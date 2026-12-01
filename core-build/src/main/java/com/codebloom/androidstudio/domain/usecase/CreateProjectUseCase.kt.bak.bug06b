@@ -1,0 +1,104 @@
+package com.codebloom.androidstudio.domain.usecase
+
+
+import android.content.Context
+import com.codebloom.androidstudio.common.ext.projectsDir
+import com.codebloom.androidstudio.data.repository.ProjectRepository
+import com.codebloom.androidstudio.domain.model.Project
+import com.codebloom.androidstudio.domain.model.JavaVersion
+import com.codebloom.androidstudio.domain.model.ProjectTemplate
+import com.codebloom.androidstudio.templates.TemplateManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+
+class CreateProjectUseCase(
+    private val context: Context,
+    private val repo: ProjectRepository
+) {
+    suspend operator fun invoke(
+        name: String,
+        packageName: String,
+        minSdk: Int,
+        targetSdk: Int,
+        template: ProjectTemplate = ProjectTemplate.EMPTY_ACTIVITY,
+        javaVersion: JavaVersion = JavaVersion.DEFAULT
+    ): Project = withContext(Dispatchers.IO) {
+        val projectDir = File(context.projectsDir, name)
+        // FIX04: refuse to overwrite existing project
+        if (projectDir.exists()) {
+            val existingProject = File(projectDir, ".ide/project.json")
+            if (existingProject.exists()) {
+                throw IllegalStateException(
+                    "Project '$name' already exists. Choose a different name."
+                )
+            }
+            val contents = projectDir.listFiles()
+            if (contents != null && contents.isNotEmpty()) {
+                throw IllegalStateException(
+                    "Folder '$name' already exists and is not empty. " +
+                    "Choose a different name or delete the existing folder."
+                )
+            }
+        }
+        if (!projectDir.exists()) projectDir.mkdirs()
+
+        val appMain = File(projectDir, "app/src/main")
+        val pkgPath = packageName.replace('.', '/')
+        val javaDir = File(appMain, "java/$pkgPath").apply { mkdirs() }
+        val resDir = File(appMain, "res").apply { mkdirs() }
+
+        // ═══ متغیرهای template ═══
+        val replacements = mapOf(
+            "PKG_NAME" to packageName,
+            "APP_NAME" to name
+        )
+
+        // ═══ انتخاب template asset ═══
+        val assetRoot = when (template) {
+            ProjectTemplate.EMPTY_ACTIVITY -> "templates/java_empty"
+            ProjectTemplate.BASIC_ACTIVITY -> "templates/java_empty"  // fallback فعلی
+            ProjectTemplate.JAVA_CONSOLE -> "templates/java_empty"    // fallback فعلی
+        }
+
+        // ═══ کپی فایل‌ها از assets ═══
+        val assets = context.assets
+
+        // 1) AndroidManifest.xml
+        TemplateManager.copyAssetFile(
+            assets = assets,
+            assetPath = "$assetRoot/AndroidManifest.xml",
+            destFile = File(appMain, "AndroidManifest.xml"),
+            replacements = replacements
+        )
+
+        // 2) کد جاوا
+        TemplateManager.copyAssetFile(
+            assets = assets,
+            assetPath = "$assetRoot/code/MainActivity.java",
+            destFile = File(javaDir, "MainActivity.java"),
+            replacements = replacements
+        )
+
+        // 3) پوشه res به صورت بازگشتی
+        TemplateManager.copyAssetDir(
+            assets = assets,
+            assetPath = "$assetRoot/res",
+            destDir = resDir,
+            replacements = replacements
+        )
+
+        // ═══ ذخیره اطلاعات پروژه ═══
+        val project = Project(
+            id = "${name}_${System.currentTimeMillis()}",
+            name = name,
+            packageName = packageName,
+            path = projectDir.absolutePath,
+            minSdk = minSdk,
+            targetSdk = targetSdk,
+            javaVersion = javaVersion.name
+        )
+        repo.save(project)
+        project
+    }
+}

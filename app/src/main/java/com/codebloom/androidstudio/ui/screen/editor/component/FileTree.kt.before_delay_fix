@@ -1,0 +1,442 @@
+package com.codebloom.androidstudio.ui.screen.editor.component
+
+
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.automirrored.filled.NoteAdd
+import androidx.compose.material.icons.automirrored.filled.DriveFileMove
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.codebloom.androidstudio.domain.model.FileNode
+import com.codebloom.androidstudio.ui.common.FileIconResolver
+import com.codebloom.androidstudio.ui.theme.*
+import java.io.File
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/**
+ * عملیاتی که کاربر می‌تواند روی فایل/پوشه انجام دهد.
+ */
+enum class FileAction { COPY, MOVE, RENAME, DELETE, NEW_FOLDER, NEW_FILE }
+
+@Composable
+fun FileTree(
+    nodes: List<FileNode>,
+    expandedPaths: Set<String>,
+    currentFile: File?,
+    dirtyFiles: Set<String>,
+    onNodeClick: (FileNode) -> Unit,
+    onExpandAll: () -> Unit,
+    onCollapseAll: () -> Unit,
+    onRefresh: () -> Unit,
+    onFileAction: (FileAction, FileNode) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val listState = rememberLazyListState()
+
+    // ═══════════════════════════════════════════════════════════
+    //  EXIT-ANIMATION STATE
+    //
+    //  LazyColumn removes items immediately when they disappear
+    //  from the data source, cutting off AnimatedVisibility exit
+    //  animations. To animate folder collapse, we keep disappeared
+    //  items in `displayedNodes` until their exit finishes, then
+    //  drop them.
+    // ═══════════════════════════════════════════════════════════
+    var displayedNodes by remember { mutableStateOf<List<FileNode>>(emptyList()) }
+    val visibilityStates = remember { mutableStateMapOf<String, MutableTransitionState<Boolean>>() }
+
+    // First composition (or first non-empty nodes): populate synchronously
+    // so the tree renders on frame 1 without an empty flash.
+    if (displayedNodes.isEmpty() && nodes.isNotEmpty()) {
+        displayedNodes = nodes
+        nodes.forEach { node ->
+            visibilityStates[node.path] = MutableTransitionState(false).apply {
+                targetState = true
+            }
+        }
+    }
+
+    LaunchedEffect(nodes) {
+        val oldDisplayed = displayedNodes
+        val oldPaths = oldDisplayed.mapTo(HashSet(oldDisplayed.size)) { it.path }
+        val newPaths = nodes.mapTo(HashSet(nodes.size)) { it.path }
+
+        // Items currently rendered but no longer in `nodes` → exiting.
+        val exitingPaths: Set<String> = oldPaths - newPaths
+
+        // 1. Visibility: new items animate in; returning items reverse
+        //    any pending exit; exiting items animate out.
+        nodes.forEach { node ->
+            val state = visibilityStates[node.path]
+            if (state == null) {
+                visibilityStates[node.path] = MutableTransitionState(false).apply {
+                    targetState = true
+                }
+            } else if (state.targetState == false) {
+                state.targetState = true
+            }
+        }
+        exitingPaths.forEach { path ->
+            visibilityStates[path]?.let { st ->
+                if (st.targetState) st.targetState = false
+            }
+        }
+
+        // 2. Rebuild display order:
+        //    - Authoritative order from `nodes`.
+        //    - Exiting items inserted right after the last non-exiting
+        //      item that preceded them in the OLD list, so their
+        //      animation plays in place (not teleported to the end).
+        val newDisplayed: List<FileNode> = if (exitingPaths.isEmpty()) {
+            nodes
+        } else {
+            val anchorOf = mutableMapOf<String, MutableList<FileNode>>()
+            val headExiting = mutableListOf<FileNode>()
+            var anchor: String? = null
+            oldDisplayed.forEach { node ->
+                if (node.path in exitingPaths) {
+                    if (anchor == null) headExiting.add(node)
+                    else anchorOf.getOrPut(anchor!!) { mutableListOf() }.add(node)
+                } else {
+                    anchor = node.path
+                }
+            }
+            buildList {
+                addAll(headExiting)
+                nodes.forEach { node ->
+                    add(node)
+                    anchorOf[node.path]?.let { addAll(it) }
+                }
+            }
+        }
+
+        if (newDisplayed != displayedNodes) {
+            displayedNodes = newDisplayed
+        }
+
+        // 3. Schedule removal after exit animation completes.
+        //    The nested `launch` is cancelled when this LaunchedEffect
+        //    restarts (nodes changed again), which is exactly what we
+        //    want for expand-after-collapse reversals.
+        if (exitingPaths.isNotEmpty()) {
+            launch {
+                delay(EXIT_ANIM_DURATION_MS + EXIT_ANIM_BUFFER_MS)
+                displayedNodes = displayedNodes.filter { it.path !in exitingPaths }
+                exitingPaths.forEach { visibilityStates.remove(it) }
+            }
+        }
+    }
+
+    Column(modifier = modifier.background(BgMain)) {
+        Row(
+            modifier = Modifier.fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 14.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(Icons.Default.FolderOpen, null, tint = Accent,
+                modifier = Modifier.size(14.dp))
+            Spacer(Modifier.width(10.dp))
+            Text("Files", color = TextSecond, fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+            IconButton(onClick = onExpandAll, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Default.UnfoldMore, "Expand All", tint = TextMuted,
+                    modifier = Modifier.size(19.dp))
+            }
+            IconButton(onClick = onCollapseAll, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Default.UnfoldLess, "Collapse All", tint = TextMuted,
+                    modifier = Modifier.size(19.dp))
+            }
+            IconButton(onClick = onRefresh, modifier = Modifier.size(34.dp)) {
+                Icon(Icons.Default.Refresh, "Refresh", tint = TextMuted,
+                    modifier = Modifier.size(19.dp))
+            }
+        }
+        HorizontalDivider(color = DividerLine.copy(alpha = 0.5f), thickness = 0.5.dp)
+
+        if (displayedNodes.isEmpty()) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Icon(Icons.Default.FolderOff, null,
+                        tint = TextMuted.copy(alpha = 0.5f),
+                        modifier = Modifier.size(40.dp))
+                    Spacer(Modifier.height(10.dp))
+                    Text("Empty project", color = TextMuted, fontSize = 14.sp)
+                }
+            }
+        } else {
+            LazyColumn(state = listState, contentPadding = PaddingValues(vertical = 6.dp)) {
+                items(displayedNodes, key = { it.path }) { node ->
+                    val state = visibilityStates[node.path]
+                    if (state != null) {
+                        AnimatedVisibility(
+                            visibleState = state,
+                            enter = expandVertically(
+                                animationSpec = tween(
+                                    durationMillis = ENTER_ANIM_DURATION_MS,
+                                    easing = FastOutSlowInEasing
+                                ),
+                                expandFrom = Alignment.Top
+                            ) + fadeIn(tween(
+                                    ENTER_ANIM_DURATION_MS, easing = FastOutSlowInEasing
+                                ))
+                              + slideInVertically(
+                                    animationSpec = tween(
+                                        durationMillis = ENTER_ANIM_DURATION_MS,
+                                        easing = FastOutSlowInEasing
+                                    ),
+                                    initialOffsetY = { -it / 4 }
+                                ),
+                            exit = shrinkVertically(
+                                animationSpec = tween(
+                                    durationMillis = EXIT_ANIM_DURATION_MS,
+                                    easing = FastOutSlowInEasing
+                                ),
+                                shrinkTowards = Alignment.Top
+                            ) + fadeOut(tween(
+                                    EXIT_ANIM_DURATION_MS, easing = FastOutSlowInEasing
+                                ))
+                        ) {
+                            FileTreeRow(
+                                node = node,
+                                isExpanded = node.path in expandedPaths,
+                                isSelected = node.file == currentFile,
+                                isDirty = node.path in dirtyFiles,
+                                onClick = { onNodeClick(node) },
+                                onFileAction = onFileAction
+                            )
+                        }
+                    } else {
+                        FileTreeRow(
+                            node = node,
+                            isExpanded = node.path in expandedPaths,
+                            isSelected = node.file == currentFile,
+                            isDirty = node.path in dirtyFiles,
+                            onClick = { onNodeClick(node) },
+                            onFileAction = onFileAction
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private const val ENTER_ANIM_DURATION_MS = 220
+private const val EXIT_ANIM_DURATION_MS = 180
+private const val EXIT_ANIM_BUFFER_MS = 40
+
+@Composable
+private fun FileTreeRow(
+    node: FileNode,
+    isExpanded: Boolean,
+    isSelected: Boolean,
+    isDirty: Boolean,
+    onClick: () -> Unit,
+    onFileAction: (FileAction, FileNode) -> Unit
+) {
+    val bg = when {
+        isSelected -> Accent.copy(alpha = 0.15f)
+        else -> Color.Transparent
+    }
+    val indentDp = (6 + node.depth * 6).dp
+
+    val rotation by animateFloatAsState(
+        targetValue = if (isExpanded) 90f else 0f,
+        animationSpec = tween(200),
+        label = "chevron"
+    )
+
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 6.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(bg)
+            .clickable(onClick = onClick)
+            .padding(start = indentDp, end = 4.dp, top = 10.dp, bottom = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        // ─── آیکون ───
+        if (node.isDirectory) {
+            Icon(
+                Icons.Default.ChevronRight,
+                contentDescription = null,
+                tint = TextMuted,
+                modifier = Modifier.size(14.dp).rotate(rotation)
+            )
+            Spacer(Modifier.width(6.dp))
+            Icon(
+                imageVector = if (isExpanded) Icons.Default.FolderOpen else Icons.Default.Folder,
+                contentDescription = null,
+                tint = if (isExpanded) IconFolderOpen else IconFolder,
+                modifier = Modifier.size(14.dp)
+            )
+        } else {
+            Spacer(Modifier.width(22.dp))
+            Icon(
+                imageVector = FileIconResolver.iconFor(node.name),
+                contentDescription = null,
+                tint = FileIconResolver.colorFor(node.name),
+                modifier = Modifier.size(14.dp)
+            )
+        }
+
+        Spacer(Modifier.width(10.dp))
+
+        // ─── نام ───
+        Text(
+            text = node.name,
+            color = when {
+                isSelected -> Accent
+                node.isDirectory -> TextPrimary
+                else -> TextSecond
+            },
+            fontSize = 15.sp,
+            fontWeight = if (node.isDirectory) FontWeight.Medium else FontWeight.Normal,
+            maxLines = 1,
+            modifier = Modifier.weight(1f)
+        )
+
+        // ─── dirty dot ───
+        if (isDirty) {
+            Spacer(Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .size(8.dp)
+                    .clip(RoundedCornerShape(4.dp))
+                    .background(Warning)
+            )
+        }
+
+        // ─── سه‌نقطه ───
+        Box {
+            IconButton(
+                onClick = { menuExpanded = true },
+                modifier = Modifier.size(32.dp)
+            ) {
+                Icon(
+                    Icons.Default.MoreVert,
+                    contentDescription = "Actions",
+                    tint = TextMuted,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            DropdownMenu(
+                expanded = menuExpanded,
+                onDismissRequest = { menuExpanded = false },
+                modifier = Modifier.background(BgElevated)
+            ) {
+                if (node.isDirectory) {
+                    DropdownMenuItem(
+                        text = { Text("New File", color = TextPrimary, fontSize = 14.sp) },
+                        leadingIcon = {
+                            Icon(
+                                Icons.AutoMirrored.Filled.NoteAdd,
+                                null,
+                                tint = Success,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onFileAction(FileAction.NEW_FILE, node)
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("New Folder", color = TextPrimary, fontSize = 14.sp) },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Default.CreateNewFolder,
+                                null,
+                                tint = Success,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        },
+                        onClick = {
+                            menuExpanded = false
+                            onFileAction(FileAction.NEW_FOLDER, node)
+                        }
+                    )
+                    HorizontalDivider(color = DividerLine.copy(alpha = 0.5f))
+                }
+
+                DropdownMenuItem(
+                    text = { Text("Copy", color = TextPrimary, fontSize = 14.sp) },
+                    leadingIcon = {
+                        Icon(Icons.Default.ContentCopy, null, tint = TextSecond, modifier = Modifier.size(18.dp))
+                    },
+                    onClick = {
+                        menuExpanded = false
+                        onFileAction(FileAction.COPY, node)
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("Move", color = TextPrimary, fontSize = 14.sp) },
+                    leadingIcon = {
+                        Icon(Icons.AutoMirrored.Filled.DriveFileMove, null, tint = TextSecond, modifier = Modifier.size(18.dp))
+                    },
+                    onClick = {
+                        menuExpanded = false
+                        onFileAction(FileAction.MOVE, node)
+                    }
+                )
+                DropdownMenuItem(
+                    text = { Text("Rename", color = TextPrimary, fontSize = 14.sp) },
+                    leadingIcon = {
+                        Icon(Icons.Default.Edit, null, tint = TextSecond, modifier = Modifier.size(18.dp))
+                    },
+                    onClick = {
+                        menuExpanded = false
+                        onFileAction(FileAction.RENAME, node)
+                    }
+                )
+                HorizontalDivider(color = DividerLine.copy(alpha = 0.5f))
+                DropdownMenuItem(
+                    text = { Text("Delete", color = ErrorRed, fontSize = 14.sp) },
+                    leadingIcon = {
+                        Icon(Icons.Default.Delete, null, tint = ErrorRed, modifier = Modifier.size(18.dp))
+                    },
+                    onClick = {
+                        menuExpanded = false
+                        onFileAction(FileAction.DELETE, node)
+                    }
+                )
+            }
+        }
+    }
+}
+
+

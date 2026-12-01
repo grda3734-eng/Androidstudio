@@ -1,0 +1,230 @@
+package com.codebloom.androidstudio.ui.screen.editor.codeeditor
+
+
+import android.graphics.Typeface
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.viewinterop.AndroidView
+import com.codebloom.androidstudio.common.fonts.FontManager
+import com.codebloom.androidstudio.di.ServiceLocator
+import com.codebloom.androidstudio.ui.screen.editor.JumpRequest
+import com.codebloom.androidstudio.ui.theme.AppThemeColors
+import io.github.rosemoe.sora.event.ContentChangeEvent
+import io.github.rosemoe.sora.langs.java.JavaLanguage
+import io.github.rosemoe.sora.widget.CodeEditor
+import io.github.rosemoe.sora.widget.schemes.EditorColorScheme
+import java.io.File
+
+@Composable
+fun CodeEditorView(
+    file: File?,
+    content: String,
+    onContentChange: (String) -> Unit,
+    onUndoRedoChanged: (Boolean, Boolean) -> Unit = { _, _ -> },
+    pendingJump: JumpRequest? = null,
+    onJumpHandled: () -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val isDark = AppThemeColors.dark
+
+    // ─── Font & Size from settings ───
+    val fontId by ServiceLocator.settingsRepository.codeFontIdFlow.collectAsState()
+    val fontSize by ServiceLocator.settingsRepository.codeFontSizeFlow.collectAsState()
+
+    var editor by remember { mutableStateOf<CodeEditor?>(null) }
+    var lastLoadedPath by remember { mutableStateOf<String?>(null) }
+    var pendingProgrammaticUpdate by remember { mutableStateOf(false) }
+
+    val bgColor = if (isDark) Color(0xFF1A1B1E) else Color(0xFFFFFFFF)
+
+    Box(modifier = modifier.background(bgColor)) {
+        AndroidView(
+            factory = { ctx ->
+                CodeEditor(ctx).apply {
+                    typefaceText = resolveTypeface(ctx, fontId)
+                    setTextSize(fontSize.toFloat())
+                    colorScheme = buildColorScheme(isDark)
+                    setLineSpacing(2f, 1.1f)
+                    setHighlightCurrentLine(true)
+                    setCursorBlinkPeriod(500)
+                    setTabWidth(4)
+                    isEditable = true
+                    setLineNumberEnabled(true)
+                    editor = this
+                }
+            },
+            update = { ed ->
+                val path = file?.absolutePath
+                if (path != null && path != lastLoadedPath) {
+                    pendingProgrammaticUpdate = true
+                    try { ed.setText(content) } catch (_: Exception) { }
+                    lastLoadedPath = path
+                    setLanguage(ed, file)
+                    try {
+                        onUndoRedoChanged(ed.canUndo(), ed.canRedo())
+                    } catch (_: Throwable) { }
+                }
+            },
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+
+    // ─── React to theme change ───
+    LaunchedEffect(editor, isDark) {
+        val ed = editor ?: return@LaunchedEffect
+        try { ed.colorScheme = buildColorScheme(isDark) } catch (_: Throwable) { }
+    }
+
+    // ─── React to font change ───
+    LaunchedEffect(editor, fontId) {
+        val ed = editor ?: return@LaunchedEffect
+        try { ed.typefaceText = resolveTypeface(context, fontId) } catch (_: Throwable) { }
+    }
+
+    // ─── React to size change ───
+    LaunchedEffect(editor, fontSize) {
+        val ed = editor ?: return@LaunchedEffect
+        try { ed.setTextSize(fontSize.toFloat()) } catch (_: Throwable) { }
+    }
+
+    LaunchedEffect(editor) {
+        val ed = editor ?: return@LaunchedEffect
+
+        // ثبت نمونه فعال برای Search / ViewModel
+        EditorInstanceHolder.set(ed)
+
+        // subscription برای تغییرات محتوا
+        val subscription = ed.subscribeEvent(ContentChangeEvent::class.java) { _, _ ->
+            if (pendingProgrammaticUpdate) {
+                pendingProgrammaticUpdate = false
+                return@subscribeEvent
+            }
+            try { onContentChange(ed.text.toString()) } catch (_: Exception) { }
+            try {
+                onUndoRedoChanged(ed.canUndo(), ed.canRedo())
+            } catch (_: Throwable) { }
+        }
+
+        try {
+            kotlinx.coroutines.awaitCancellation()
+        } finally {
+            try { subscription.unsubscribe() } catch (_: Exception) { }
+            EditorInstanceHolder.clear()
+        }
+    }
+
+    LaunchedEffect(pendingJump, editor, file) {
+        val jump = pendingJump ?: return@LaunchedEffect
+        val ed = editor ?: return@LaunchedEffect
+        if (file?.absolutePath != jump.filePath) return@LaunchedEffect
+
+        kotlinx.coroutines.delay(200)
+        try { performJump(ed, jump.line, jump.column, jump.length) } catch (_: Exception) { }
+        onJumpHandled()
+    }
+}
+
+private fun resolveTypeface(context: android.content.Context, fontId: String): Typeface {
+    if (fontId == "system") return Typeface.MONOSPACE
+    return FontManager.getTypeface(context, fontId) ?: Typeface.MONOSPACE
+}
+
+/**
+ * ساخت رنگ‌بندی ادیتور بر اساس تم.
+ */
+private fun buildColorScheme(dark: Boolean): EditorColorScheme {
+    return EditorColorScheme().apply {
+        if (dark) {
+            // ─── Dark: Darcula-like ───
+            setColor(EditorColorScheme.KEYWORD, 0xFFCC7832.toInt())
+            setColor(EditorColorScheme.COMMENT, 0xFF808080.toInt())
+            setColor(EditorColorScheme.LITERAL, 0xFF6A8759.toInt())
+            setColor(EditorColorScheme.OPERATOR, 0xFFA9B7C6.toInt())
+            setColor(EditorColorScheme.IDENTIFIER_NAME, 0xFFA9B7C6.toInt())
+            setColor(EditorColorScheme.IDENTIFIER_VAR, 0xFFA9B7C6.toInt())
+            setColor(EditorColorScheme.FUNCTION_NAME, 0xFFFFC66D.toInt())
+            setColor(EditorColorScheme.LINE_NUMBER, 0xFF606366.toInt())
+            setColor(EditorColorScheme.LINE_NUMBER_BACKGROUND, 0xFF1A1B1E.toInt())
+            setColor(EditorColorScheme.WHOLE_BACKGROUND, 0xFF1A1B1E.toInt())
+            setColor(EditorColorScheme.TEXT_NORMAL, 0xFFA9B7C6.toInt())
+            setColor(EditorColorScheme.CURRENT_LINE, 0xFF2A2D30.toInt())
+            setColor(EditorColorScheme.LINE_DIVIDER, 0xFF35373C.toInt())
+            setColor(EditorColorScheme.BLOCK_LINE, 0xFF2A2D30.toInt())
+            setColor(EditorColorScheme.SCROLL_BAR_THUMB, 0xFF4A4D52.toInt())
+            setColor(EditorColorScheme.SCROLL_BAR_TRACK, 0xFF1E1F22.toInt())
+        } else {
+            // ─── Light: IntelliJ-like ───
+            setColor(EditorColorScheme.KEYWORD, 0xFF0033B3.toInt())
+            setColor(EditorColorScheme.COMMENT, 0xFF8C8C8C.toInt())
+            setColor(EditorColorScheme.LITERAL, 0xFF067D17.toInt())
+            setColor(EditorColorScheme.OPERATOR, 0xFF1C1B1F.toInt())
+            setColor(EditorColorScheme.IDENTIFIER_NAME, 0xFF1C1B1F.toInt())
+            setColor(EditorColorScheme.IDENTIFIER_VAR, 0xFF1C1B1F.toInt())
+            setColor(EditorColorScheme.FUNCTION_NAME, 0xFF00627A.toInt())
+            setColor(EditorColorScheme.LINE_NUMBER, 0xFF9CA0A8.toInt())
+            setColor(EditorColorScheme.LINE_NUMBER_BACKGROUND, 0xFFF5F5F7.toInt())
+            setColor(EditorColorScheme.WHOLE_BACKGROUND, 0xFFFFFFFF.toInt())
+            setColor(EditorColorScheme.TEXT_NORMAL, 0xFF1C1B1F.toInt())
+            setColor(EditorColorScheme.CURRENT_LINE, 0xFFF0F0F4.toInt())
+            setColor(EditorColorScheme.LINE_DIVIDER, 0xFFE0E0E5.toInt())
+            setColor(EditorColorScheme.BLOCK_LINE, 0xFFE8E8EE.toInt())
+            setColor(EditorColorScheme.SCROLL_BAR_THUMB, 0xFFB0B0B8.toInt())
+            setColor(EditorColorScheme.SCROLL_BAR_TRACK, 0xFFEEEEF2.toInt())
+        }
+    }
+}
+
+private fun setLanguage(editor: CodeEditor, file: File?) {
+    val ext = file?.extension?.lowercase() ?: return
+    try {
+        when (ext) {
+            "java", "kt", "kts", "xml", "xsd", "xsl", "xslt", "svg", "html", "htm" -> {
+                editor.setEditorLanguage(JavaLanguage())
+            }
+            else -> { }
+        }
+    } catch (_: Throwable) { }
+}
+
+private fun performJump(editor: CodeEditor, line: Int, column: Int, length: Int = 0) {
+    val targetLine = (line - 1).coerceAtLeast(0)
+    val targetCol = column.coerceAtLeast(0)
+
+    if (length > 0) {
+        try {
+            editor.setSelectionRegion(
+                targetLine, targetCol,
+                targetLine, targetCol + length
+            )
+            editor.ensureSelectionVisible()
+            return
+        } catch (_: Throwable) { }
+    }
+
+    try {
+        editor.setSelection(targetLine, targetCol)
+        editor.ensureSelectionVisible()
+        return
+    } catch (_: Throwable) { }
+
+    try {
+        val m = editor.javaClass.getMethod("jumpToLine", Int::class.javaPrimitiveType)
+        m.invoke(editor, targetLine)
+        return
+    } catch (_: Exception) { }
+
+    try {
+        val m = editor.javaClass.getMethod(
+            "setSelectionAround",
+            Int::class.javaPrimitiveType,
+            Int::class.javaPrimitiveType
+        )
+        m.invoke(editor, targetLine, targetCol)
+    } catch (_: Exception) { }
+}

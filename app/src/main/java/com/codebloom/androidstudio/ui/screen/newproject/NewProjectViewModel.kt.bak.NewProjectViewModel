@@ -1,0 +1,76 @@
+package com.codebloom.androidstudio.ui.screen.newproject
+
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.codebloom.androidstudio.di.ServiceLocator
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+class NewProjectViewModel : ViewModel() {
+
+    private val _state = MutableStateFlow(NewProjectState())
+    val state: StateFlow<NewProjectState> = _state.asStateFlow()
+
+    fun onNameChange(v: String) {
+        val pkg = if (v.isNotBlank())
+            "com.example." + v.lowercase().replace(Regex("[^a-z0-9]"), "")
+        else "com.example.myapp"
+        _state.value = _state.value.copy(name = v, packageName = pkg, error = null)
+    }
+
+    fun onPackageChange(v: String) {
+        _state.value = _state.value.copy(packageName = v, error = null)
+    }
+
+    fun onMinSdkChange(v: Int) {
+        _state.value = _state.value.copy(minSdk = v)
+    }
+
+    fun onTargetSdkChange(v: Int) {
+        _state.value = _state.value.copy(targetSdk = v)
+    }
+
+    fun onTemplateChange(v: com.codebloom.androidstudio.domain.model.ProjectTemplate) {
+        _state.value = _state.value.copy(template = v)
+    }
+
+    fun onJavaVersionChange(v: com.codebloom.androidstudio.domain.model.JavaVersion) {
+        _state.value = _state.value.copy(javaVersion = v)
+    }
+
+    fun create() {
+        val s = _state.value
+        if (s.name.isBlank()) {
+            _state.value = s.copy(error = "Project name cannot be empty")
+            return
+        }
+        if (s.minSdk > s.targetSdk) {
+            _state.value = s.copy(error = "Min SDK cannot be greater than Target SDK")
+            return
+        }
+        if (!s.packageName.matches(Regex("^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)+$"))) {
+            _state.value = s.copy(error = "Invalid package name")
+            return
+        }
+        viewModelScope.launch {
+            _state.value = s.copy(isCreating = true, error = null)
+            try {
+                ServiceLocator.createProjectUseCase(
+                    name = s.name,
+                    packageName = s.packageName,
+                    minSdk = s.minSdk,
+                    targetSdk = s.targetSdk
+                )
+                _state.value = _state.value.copy(isCreating = false, success = true)
+            } catch (e: Exception) {
+                _state.value = _state.value.copy(
+                    isCreating = false,
+                    error = e.message ?: "Project creation failed"
+                )
+            }
+        }
+    }
+}

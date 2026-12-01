@@ -1,0 +1,13 @@
+# :core-build — ProGuard rules
+-keep class com.codebloom.androidstudio.toolchain.** { *; }
+-keep class com.codebloom.androidstudio.data.dependency.** { *; }
+-keep class com.codebloom.androidstudio.domain.build.** { *; }
+-keep class org.bouncycastle.** { *; }
+-keep class org.eclipse.jdt.** { *; }
+-keep class com.android.tools.r8.** { *; }
+-dontwarn org.bouncycastle.**
+-dontwarn org.eclipse.jdt.**
+-dontwarn com.android.tools.r8.**
+-dontwarn org.apache.commons.**
+-dontwarn javax.lang.model.**
+-dontwarn javax.tools.**

@@ -1,0 +1,350 @@
+package com.codebloom.androidstudio.data.dependency
+
+
+import com.codebloom.androidstudio.common.logger.FileLogger
+import com.codebloom.androidstudio.domain.dependency.ArtifactType
+import com.codebloom.androidstudio.domain.dependency.DependencyRequest
+import com.codebloom.androidstudio.domain.dependency.Scope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.w3c.dom.Document
+import org.w3c.dom.Element
+import java.io.File
+import java.io.StringReader
+import javax.xml.parsers.DocumentBuilderFactory
+import org.xml.sax.InputSource
+
+class PomParser(
+    private val cache: DependencyCache,
+    private val fetcher: HttpFetcher,
+    private val repositories: RepositoryManager,
+    private val moduleParser: GradleModuleParser = GradleModuleParser()
+) {
+    data class ParsedPom(
+        val request: DependencyRequest,
+        val packaging: ArtifactType,
+        val dependencies: List<DependencyRequest>,
+        val dependencyManagement: List<DependencyRequest>,
+        val properties: Map<String, String>,
+        val parent: DependencyRequest? = null,
+        val pomFile: File? = null,
+        val moduleFile: File? = null,
+        val fromModule: Boolean = false,
+        val constraints: List<DependencyRequest> = emptyList()
+    )
+
+    suspend fun resolvePom(req: DependencyRequest): ParsedPom? = withContext(Dispatchers.IO) {
+        // ⭐ اول .module رو امتحان کن (variant-aware)
+        val moduleResult = tryFetchModule(req)
+        if (moduleResult != null) return@withContext moduleResult
+
+        val chain = mutableListOf<ParsedPom>()
+        var current: DependencyRequest? = req
+        val visited = mutableSetOf<String>()
+        while (current != null && current.classifierKey !in visited) {
+            visited.add(current.classifierKey)
+            val parsed = fetchAndParseRaw(current) ?: break
+            chain.add(parsed)
+            current = parsed.parent
+        }
+        if (chain.isEmpty()) return@withContext null
+
+        val mergedProps = mutableMapOf<String, String>()
+        for (p in chain.reversed()) p.properties.forEach { (k, v) ->
+            mergedProps[k] = substitute(v, mergedProps)
+        }
+
+        val allMgmt = mutableListOf<DependencyRequest>()
+        val boms = mutableListOf<DependencyRequest>()
+        var packaging = ArtifactType.JAR
+        for (p in chain) {
+            if (p.packaging != ArtifactType.UNKNOWN && p.packaging != ArtifactType.JAR)
+                packaging = p.packaging
+            p.dependencyManagement.forEach { dm ->
+                if (dm.scope == Scope.POM_IMPORT) boms.add(dm) else allMgmt.add(dm)
+            }
+        }
+
+        val importedMgmt = mutableListOf<DependencyRequest>()
+        for (bom in boms) {
+            try {
+                importedMgmt.addAll(processBomSafely(bom, mergedProps, mutableSetOf()))
+            } catch (e: Exception) {
+                FileLogger.logError("BOM import failed: " + bom.coordinate, e)
+            }
+        }
+
+        val finalMgmt = mutableListOf<DependencyRequest>()
+        (allMgmt + importedMgmt).forEach { dm ->
+            if (finalMgmt.none { it.classifierKey == dm.classifierKey }) finalMgmt.add(dm)
+        }
+
+        val mergedDeps = mutableListOf<DependencyRequest>()
+        for (p in chain) p.dependencies.forEach { dep ->
+            val versioned = if (dep.version.isBlank()) {
+                val m = finalMgmt.find { it.classifierKey == dep.classifierKey }
+                if (m != null) dep.copy(version = m.version) else dep
+            } else dep
+            if (mergedDeps.none { it.classifierKey == versioned.classifierKey })
+                mergedDeps.add(versioned)
+        }
+
+        val runtime = mergedDeps
+            .filter { it.scope.isIncludedInBuild && !it.optional }
+            .filter { it.version.isNotBlank() }
+
+        val allConstraints = chain.flatMap { it.constraints }
+        ParsedPom(req, packaging, runtime, finalMgmt, mergedProps,
+                  chain.firstOrNull()?.parent, chain.firstOrNull()?.pomFile,
+                  constraints = allConstraints)
+    }
+
+    // ⭐ تلاش برای خواندن .module اول
+    private suspend fun tryFetchModule(req: DependencyRequest): ParsedPom? {
+    // Bug 1: cached .module avoids 150+ 404 requests per resolve
+    val isDynamic = req.version.contains("+") ||
+                    req.version == "LATEST" ||
+                    req.version == "RELEASE" ||
+                    req.version.startsWith("[") ||
+                    req.version.startsWith("(")
+    val isSnapshot = req.version.endsWith("-SNAPSHOT", ignoreCase = true)
+    val ttl = if (isDynamic || isSnapshot) 24L * 3600_000 else Long.MAX_VALUE
+    val cache404 = !isDynamic && !isSnapshot
+
+    // ─── 1. Positive cache ───
+    if (cache.moduleCacheValid(req, ttl)) {
+        try {
+            val file = cache.getModuleFile(req)
+            if (file != null) {
+                val parsed = moduleParser.parse(file.readText())
+                if (parsed != null) {
+                    val best = parsed.bestAndroidRuntime()
+                    if (best != null) {
+                        val packaging = if (best.isAndroidRuntime() || best.isAndroidApi())
+                            ArtifactType.AAR else ArtifactType.JAR
+                        FileLogger.log("Module: CACHE HIT ${req.coordinate}")
+                        return ParsedPom(req, packaging, best.dependencies, emptyList(),
+                                         emptyMap(), constraints = best.constraints)
+                    }
+                } else {
+                    FileLogger.log("Module: corrupt cache, evicting ${req.coordinate}")
+                    cache.clearModuleCache(req)
+                }
+            }
+        } catch (e: Exception) {
+            FileLogger.logError("Module cache read failed: ${req.coordinate}", e)
+            cache.clearModuleCache(req)
+        }
+    }
+
+    // ─── 2. Negative cache (404) ───
+    if (cache404 && cache.isModuleMiss(req)) {
+        FileLogger.log("Module: NEGATIVE CACHE (404) ${req.coordinate}")
+        return null
+    }
+
+    // ─── 3. Network ───
+    val rel = "${req.groupId.replace('.', '/')}/${req.artifactId}/" +
+              "${req.version}/${req.artifactId}-${req.version}.module"
+    val urls = repositories.active().map { "${it.url}$rel" }
+    if (urls.isEmpty()) return null
+
+    val result = fetcher.fetchBytesFromAny(urls)
+    if (!result.success || result.data == null) {
+        if (result.httpCode == 404 && cache404) {
+            FileLogger.log("Module: 404 cached 7d: ${req.coordinate}")
+            cache.markModuleMiss(req)
+        }
+        return null
+    }
+
+    // ─── 4. Store ───
+    try { cache.storeModule(req, result.data) }
+    catch (e: Exception) { FileLogger.logError("Module store failed", e) }
+
+    val parsed = moduleParser.parse(result.data.toString(Charsets.UTF_8)) ?: return null
+    val best = parsed.bestAndroidRuntime() ?: return null
+    val packaging = if (best.isAndroidRuntime() || best.isAndroidApi())
+        ArtifactType.AAR else ArtifactType.JAR
+    FileLogger.log("Module: FETCHED ${req.coordinate}")
+    return ParsedPom(req, packaging, best.dependencies, emptyList(), emptyMap(),
+                     constraints = best.constraints)
+}
+
+    private suspend fun processBomSafely(
+        bom: DependencyRequest,
+        extraProps: Map<String, String>,
+        visited: MutableSet<String>
+    ): List<DependencyRequest> {
+        return try {
+            processBom(bom, extraProps, visited)
+        } catch (e: Exception) {
+            FileLogger.logError("BOM process failed: " + bom.coordinate, e)
+            emptyList()
+        }
+    }
+
+    private suspend fun processBom(
+        bom: DependencyRequest, extraProps: Map<String, String>, visited: MutableSet<String>
+    ): List<DependencyRequest> {
+        if (bom.classifierKey in visited) return emptyList()
+        visited.add(bom.classifierKey)
+
+        // Fix #5: follow parent chain to collect all properties
+        val chain = mutableListOf<ParsedPom>()
+        var current: DependencyRequest? = bom.copy(version = substitute(bom.version, extraProps))
+        val localVisited = mutableSetOf<String>()
+        while (current != null && current.classifierKey !in localVisited) {
+            localVisited.add(current.classifierKey)
+            val parsed = fetchAndParseRaw(current) ?: break
+            chain.add(parsed)
+            current = parsed.parent
+        }
+        if (chain.isEmpty()) return emptyList()
+
+        val bomProps = mutableMapOf<String, String>()
+        for (p in chain.reversed()) {
+            p.properties.forEach { (k, v) ->
+                bomProps[k] = substitute(v, bomProps)
+            }
+        }
+        val effectiveProps = bomProps + extraProps
+
+        val result = mutableListOf<DependencyRequest>()
+        for (p in chain) {
+            p.dependencyManagement.forEach { dm ->
+                val resolvedVersion = substitute(dm.version, effectiveProps)
+                val resolved = dm.copy(version = resolvedVersion)
+                if (resolved.scope == Scope.POM_IMPORT) {
+                    result.addAll(processBom(resolved, effectiveProps, visited))
+                } else if (resolved.version.isNotBlank() &&
+                           !resolved.version.contains("\${")) {
+                    result.add(resolved)
+                }
+            }
+        }
+        return result
+    }
+
+    private suspend fun fetchAndParseRaw(req: DependencyRequest): ParsedPom? {
+        val pomFile = getOrFetchPom(req) ?: return null
+        val doc = parseXml(pomFile.readText()) ?: return null
+        return parsePomDocument(doc, req, pomFile)
+    }
+
+    private suspend fun getOrFetchPom(req: DependencyRequest): File? {
+        cache.getPomFile(req)?.let { return it }
+        val rel = "${req.groupId.replace('.', '/')}/${req.artifactId}/" +
+                  "${req.version}/${req.artifactId}-${req.version}.pom"
+        val urls = repositories.active().map { "${it.url}$rel" }
+        if (urls.isEmpty()) return null
+        val r = fetcher.fetchBytesFromAny(urls)
+        if (!r.success || r.data == null) {
+            FileLogger.log("POM not found: $req")
+            return null
+        }
+        return cache.store(req, ArtifactType.POM, r.data)
+    }
+
+    private fun parseXml(xml: String): Document? = try {
+        val f = DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = false
+            isIgnoringElementContentWhitespace = true
+        }
+        val b = f.newDocumentBuilder()
+        b.setEntityResolver { _, _ -> InputSource(StringReader("")) }
+        b.parse(InputSource(StringReader(xml)))
+    } catch (e: Exception) { FileLogger.log("POM parse err: ${e.message}"); null }
+
+    private fun parsePomDocument(doc: Document, req: DependencyRequest, file: File): ParsedPom {
+        val root = doc.documentElement
+        val packaging = when (getTag(root, "packaging")?.lowercase()) {
+            "aar" -> ArtifactType.AAR
+            "pom" -> ArtifactType.POM
+            else -> ArtifactType.JAR
+        }
+        val props = mutableMapOf<String, String>()
+        findChild(root, "properties")?.let { p ->
+            val c = p.childNodes
+            for (i in 0 until c.length) {
+                val n = c.item(i)
+                if (n is Element) props[n.tagName] = n.textContent?.trim() ?: ""
+            }
+        }
+        getTag(root, "version")?.let { props["project.version"] = it }
+        getTag(root, "groupId")?.let { props["project.groupId"] = it }
+        getTag(root, "artifactId")?.let { props["project.artifactId"] = it }
+
+        val parent = findChild(root, "parent")?.let { p ->
+            val g = getTag(p, "groupId") ?: return@let null
+            val a = getTag(p, "artifactId") ?: return@let null
+            val v = getTag(p, "version") ?: return@let null
+            // relativePath خوانده می‌شود اما فعلاً فقط برای لاگ
+            getTag(p, "relativePath")?.let { FileLogger.log("relativePath: $it") }
+            DependencyRequest(g, a, v)
+        }
+
+        val mgmt = findChild(root, "dependencyManagement")
+            ?.let { findChild(it, "dependencies") }
+            ?.let { parseDeps(it, req, props) } ?: emptyList()
+        val deps = findChild(root, "dependencies")
+            ?.let { parseDeps(it, req, props) } ?: emptyList()
+        return ParsedPom(req, packaging, deps, mgmt, props, parent, file,
+                         constraints = mgmt.filter { it.scope != Scope.POM_IMPORT })
+    }
+
+    private fun parseDeps(
+        node: Element, parentReq: DependencyRequest, props: Map<String, String>
+    ): List<DependencyRequest> {
+        val result = mutableListOf<DependencyRequest>()
+        val c = node.childNodes
+        for (i in 0 until c.length) {
+            val n = c.item(i)
+            if (n !is Element || n.tagName != "dependency") continue
+            val g = getTag(n, "groupId")?.let { substitute(it, props) } ?: continue
+            val a = getTag(n, "artifactId")?.let { substitute(it, props) } ?: continue
+            val vRaw = getTag(n, "version")?.let { substitute(it, props) }
+            val v = vRaw?.takeIf { !it.contains("\${") } ?: ""
+            val cls = getTag(n, "classifier")?.let { substitute(it, props) }?.takeIf { it.isNotBlank() }
+            val type = getTag(n, "type")?.let { substitute(it, props) }?.takeIf { it.isNotBlank() }
+            val scopeStr = getTag(n, "scope")?.let { substitute(it, props) }
+            val scope = if (scopeStr == "import" && type == "pom") Scope.POM_IMPORT else Scope.parse(scopeStr)
+            val optional = getTag(n, "optional")?.equals("true", true) == true
+            val ex = mutableListOf<Pair<String, String>>()
+            findChild(n, "exclusions")?.let { excl ->
+                val ec = excl.childNodes
+                for (j in 0 until ec.length) {
+                    val e = ec.item(j)
+                    if (e is Element && e.tagName == "exclusion") {
+                        ex.add((getTag(e, "groupId") ?: "*") to (getTag(e, "artifactId") ?: "*"))
+                    }
+                }
+            }
+            result.add(DependencyRequest(
+                g, a, v, cls, type, scope, optional, parentReq.exclusions + ex
+            ))
+        }
+        return result
+    }
+
+    private fun getTag(parent: Element, name: String): String? =
+        findChild(parent, name)?.textContent?.trim()?.takeIf { it.isNotBlank() }
+
+    private fun findChild(parent: Element, name: String): Element? {
+        val c = parent.childNodes
+        for (i in 0 until c.length) {
+            val n = c.item(i)
+            if (n is Element && n.tagName == name) return n
+        }
+        return null
+    }
+
+    private fun substitute(text: String, props: Map<String, String>): String {
+        if (!text.contains("\${")) return text
+        var r = text
+        repeat(3) {
+            r = Regex("\\$\\{([^}]+)\\}").replace(r) { m -> props[m.groupValues[1]] ?: m.value }
+        }
+        return r
+    }
+}

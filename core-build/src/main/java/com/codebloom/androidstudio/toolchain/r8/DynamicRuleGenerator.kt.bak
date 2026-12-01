@@ -1,0 +1,129 @@
+package com.codebloom.androidstudio.toolchain.r8
+
+import com.codebloom.androidstudio.common.logger.FileLogger
+import java.io.File
+
+object DynamicRuleGenerator {
+
+    private data class RuleSpec(
+        val id: String,
+        val check: (String) -> Boolean,
+        val rules: String
+    )
+
+    private val RULE_REGISTRY = listOf(
+        RuleSpec("gson", { it.contains("gson") && !it.contains("retrofit") }, """
+            -keep class com.google.gson.** { *; }
+            -keepclassmembers,allowobfuscation class * { @com.google.gson.annotations.SerializedName <fields>; }
+            -keep class * implements com.google.gson.TypeAdapterFactory { *; }
+            -keep class * implements com.google.gson.JsonSerializer { *; }
+            -keep class * implements com.google.gson.JsonDeserializer { *; }
+        """.trimIndent()),
+        RuleSpec("retrofit", { it.contains("retrofit") }, """
+            -keep class retrofit2.** { *; }
+            -keepclasseswithmembers class * { @retrofit2.http.* <methods>; }
+            -keep,allowobfuscation,allowshrinking interface retrofit2.Call
+            -keep,allowobfuscation,allowshrinking class retrofit2.Response
+            -dontwarn okhttp3.**
+            -dontwarn okio.**
+            -dontwarn javax.annotation.**
+        """.trimIndent()),
+        RuleSpec("realm", { it.contains("realm") }, """
+            -keep class io.realm.** { *; }
+            -keep @io.realm.annotations.RealmClass class * { *; }
+            -keep class * extends io.realm.RealmObject { *; }
+            -keep class * implements io.realm.RealmModel { *; }
+            -keepclasseswithmembers class * { @io.realm.annotations.RealmClass <fields>; }
+            -dontwarn io.realm.**
+        """.trimIndent()),
+        RuleSpec("rxjava", { it.contains("rxjava") || it.contains("reactivex") }, """
+            -keep class io.reactivex.** { *; }
+            -dontwarn io.reactivex.**
+            -dontwarn java.util.concurrent.Flow*
+        """.trimIndent()),
+        RuleSpec("eventbus", { it.contains("eventbus") }, """
+            -keepclassmembers class * { @org.greenrobot.eventbus.Subscribe <methods>; }
+            -keep enum org.greenrobot.eventbus.ThreadMode { *; }
+        """.trimIndent()),
+        RuleSpec("moshi", { it.contains("moshi") }, """
+            -keep class com.squareup.moshi.** { *; }
+            -keep class * implements com.squareup.moshi.JsonAdapter { *; }
+            -keepclassmembers class * { @com.squareup.moshi.Json <fields>; }
+        """.trimIndent()),
+        RuleSpec("glide", { it.contains("glide") }, """
+            -keep public class * implements com.bumptech.glide.module.GlideModule
+            -keep class * extends com.bumptech.glide.module.AppGlideModule { <init>(...); }
+            -keep public enum com.bumptech.glide.load.resource.bitmap.ImageHeaderParser${'$'}** { **[] ${'$'}VALUES; public *; }
+        """.trimIndent()),
+        RuleSpec("picasso", { it.contains("picasso") }, """
+            -keep class com.squareup.picasso.** { *; }
+            -dontwarn com.squareup.picasso.**
+        """.trimIndent()),
+        RuleSpec("firebase", { it.contains("firebase") }, """
+            -keep class com.google.firebase.** { *; }
+            -dontwarn com.google.firebase.**
+        """.trimIndent()),
+        RuleSpec("room", { it.contains("androidx.room") || it.contains("room-") }, """
+            -keep class androidx.room.** { *; }
+            -keep class * extends androidx.room.RoomDatabase { *; }
+            -dontwarn androidx.room.**
+        """.trimIndent()),
+        RuleSpec("dagger_hilt", { it.contains("dagger") || it.contains("hilt") }, """
+            -keep class dagger.** { *; }
+            -keep class javax.inject.** { *; }
+            -keep class * extends dagger.internal.Binding { *; }
+            -dontwarn dagger.**
+        """.trimIndent()),
+        RuleSpec("coroutines", { it.contains("kotlinx-coroutines") }, """
+            -keep class kotlinx.coroutines.** { *; }
+            -dontwarn kotlinx.coroutines.**
+        """.trimIndent()),
+        RuleSpec("timber", { it.contains("timber") }, """
+            -keep class timber.log.** { *; }
+            -dontwarn timber.log.**
+        """.trimIndent())
+    )
+
+    fun generateRules(
+        pureJarDependencies: List<File>,
+        appPackage: String?,
+        outputFile: File
+    ): File {
+        val sb = StringBuilder()
+        sb.appendLine("# ═══ AUTO-GENERATED DYNAMIC R8 RULES ═══")
+        sb.appendLine()
+        
+        val jarNames = pureJarDependencies.map { it.name.lowercase() }
+        var appliedCount = 0
+
+        for (spec in RULE_REGISTRY) {
+            if (jarNames.any { spec.check(it) }) {
+                sb.appendLine("# --- ${spec.id} ---")
+                sb.appendLine(spec.rules)
+                sb.appendLine()
+                appliedCount++
+            }
+        }
+
+        if (!appPackage.isNullOrBlank()) {
+            sb.appendLine("# --- USER APP MODELS (${appPackage}) ---")
+            sb.appendLine("-keep class $appPackage.** { *; }")
+            sb.appendLine("-keepclassmembers class $appPackage.** { <fields>; <methods>; }")
+            sb.appendLine("-keepnames class $appPackage.** { *; }")
+            sb.appendLine()
+        }
+
+        sb.appendLine("# --- GLOBAL MISSING CLASSES SUPPRESSIONS ---")
+        sb.appendLine("-dontwarn javax.naming.**")
+        sb.appendLine("-dontwarn java.awt.**")
+        sb.appendLine("-dontwarn javax.lang.model.**")
+        sb.appendLine("-dontwarn org.slf4j.**")
+        sb.appendLine("-dontwarn sun.misc.**")
+
+        outputFile.parentFile?.mkdirs()
+        outputFile.writeText(sb.toString())
+
+        FileLogger.log("DynamicRuleGenerator: $appliedCount libraries detected, rules written to ${outputFile.name}")
+        return outputFile
+    }
+}

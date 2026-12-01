@@ -1,0 +1,654 @@
+// STEP_TIMING_V1
+// GRADLE_STYLE_TASK_NAMES
+package com.codebloom.androidstudio.domain.build.pipeline
+
+import com.codebloom.androidstudio.common.logger.FileLogger
+import com.codebloom.androidstudio.data.dependency.AarExtractor
+import com.codebloom.androidstudio.data.dependency.ArtifactDownloader
+import com.codebloom.androidstudio.data.dependency.AssetsMerger
+import com.codebloom.androidstudio.data.dependency.GraphResolver
+import com.codebloom.androidstudio.data.dependency.LibraryRGeneratorV3
+import com.codebloom.androidstudio.data.dependency.NativeLibsPacker
+import com.codebloom.androidstudio.data.dependency.ProguardRulesIntegrator
+import com.codebloom.androidstudio.data.dependency.ResourceQualifierMerger
+import com.codebloom.androidstudio.data.dependency.StyleThemeMerger
+import com.codebloom.androidstudio.di.ServiceLocator
+import com.codebloom.androidstudio.domain.build.BuildEnvironment
+import com.codebloom.androidstudio.domain.build.MemoryGuard
+import com.codebloom.androidstudio.domain.build.cache.BuildCache
+import com.codebloom.androidstudio.domain.build.cache.CleanDecision
+import com.codebloom.androidstudio.domain.build.cache.SmartClean
+import com.codebloom.androidstudio.domain.build.incremental.IncrementalDexCompiler
+import com.codebloom.androidstudio.domain.build.incremental.IncrementalResourceCompiler
+import com.codebloom.androidstudio.domain.dependency.ArtifactType
+import com.codebloom.androidstudio.domain.dependency.ManifestMergerV2
+import com.codebloom.androidstudio.domain.dependency.VersionConflict
+import com.codebloom.androidstudio.toolchain.aapt2.Aapt2ErrorParser
+import com.codebloom.androidstudio.toolchain.aapt2.Aapt2Wrapper
+import com.codebloom.androidstudio.toolchain.apksigner.ApkSigner
+import com.codebloom.androidstudio.toolchain.ecj.EcjCompiler
+import com.codebloom.androidstudio.toolchain.packaging.ApkPackager
+import com.codebloom.androidstudio.toolchain.zipalign.ZipalignWrapper
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/**
+ * BuildPipelineV2 — استفاده از کامپوننت‌های جدید:
+ *  - ManifestMergerV2 (tools:node, tools:replace)
+ *  - LibraryRGeneratorV3 (R.java درست)
+ *  - ResourceQualifierMerger + StyleThemeMerger
+ *  - IncrementalResourceCompiler + IncrementalDexCompiler
+ *  - ProguardRulesIntegrator
+ *  - MemoryGuard قبل از مراحل سنگین
+ */
+class BuildPipelineV2(
+    private val env: BuildEnvironment,
+    private val listener: BuildListener,
+    private val useCache: Boolean = true
+) {
+    interface BuildListener {
+        fun onStep(step: Int, total: Int, label: String)
+        fun onProgress(progress: Float)
+        fun onLog(level: String, message: String)
+    }
+
+    sealed class BuildResult {
+        data class Success(val apkPath: String) : BuildResult()
+        data class Failure(val message: String, val step: String) : BuildResult()
+    }
+
+    // ═══════════════════════════════════════════════════
+    //  GRADLE_STYLE_TASK_NAMES — naming convention
+    // ═══════════════════════════════════════════════════
+
+    /** prefix که همه‌ی تسک‌ها دارن. */
+    private val taskPrefix: String get() = ":app:"
+
+    /** suffix وابسته به variant. */
+    private val variantSuffix: String get() = if (env.isRelease) "Release" else "Debug"
+
+    /**
+     * ساخت نام تسک به سبک Gradle.
+     * @param base نام پایه بدون suffix (e.g. "prepareForBuild")
+     */
+    private fun task(base: String): String {
+        // بعضی taskها suffix ندارن (مثل prepareForBuild)
+        val noSuffix = setOf(
+            "prepareForBuild",
+            "createBuildDirs",
+            "resolveDependenciesGraph",
+            "downloadArtifacts",
+            "extractAarFiles",
+            "createRFile",
+            "generateBuildConfig"
+        )
+        return if (base in noSuffix) {
+            "$taskPrefix$base"
+        } else {
+            "$taskPrefix$base$variantSuffix"
+        }
+    }
+
+    /**
+     * ثبت زمان شروع یک مرحله.
+     */
+    private fun markStepStart(step: Int) {
+        stepTimings[step] = System.currentTimeMillis()
+    }
+
+    /**
+     * چاپ خلاصه‌ی زمان هر مرحله.
+     */
+    private fun printTimingSummary() {
+        if (stepTimings.isEmpty()) return
+
+        listener.onLog("INFO", "═══ Build Timing Summary ═══")
+        val sorted = stepTimings.entries.sortedBy { it.key }
+        var prevTime = buildStartTime
+        var totalMs = 0L
+
+        for ((idx, startMs) in sorted) {
+            val duration = startMs - prevTime
+            if (duration < 0) continue
+            totalMs += duration
+            val label = "Step $idx"
+            val bar = "█".repeat((duration / 50).coerceAtMost(40).toInt())
+            listener.onLog("INFO", String.format("%-12s %6dms  %s", label, duration, bar))
+            prevTime = startMs
+        }
+
+        val totalDuration = System.currentTimeMillis() - buildStartTime
+        listener.onLog("INFO", "─────────────────────────────")
+        listener.onLog("SUCCESS", String.format("Total build: %dms (%.2fs)", totalDuration, totalDuration / 1000.0))
+    }
+
+    // STEP_TIMING_V1
+    private val stepTimings = java.util.concurrent.ConcurrentHashMap<Int, Long>()
+    private val buildStartTime = System.currentTimeMillis()
+    private val totalSteps = 17
+    private val cache = BuildCache(env.projectDir)
+    private val mergedResDir = File(env.buildDir, "merged-res-v2")
+    private val mergedAssetsDir = File(env.buildDir, "merged-assets")
+    private val resCacheDir = File(env.buildDir, "res-cache")
+    private val dexCacheDir = File(env.buildDir, "dex-lib-cache")
+
+    suspend fun execute(): BuildResult = withContext(Dispatchers.IO) {
+        var step = "init"
+        val start = System.currentTimeMillis()
+
+        try {
+            FileLogger.log("BUILD START V2")
+            listener.onLog("INFO", "═══ Build Pipeline V2 ═══")
+            listener.onLog("INFO", "  Variant: " + env.variant.name)
+
+            step = "smart_clean"
+            listener.onStep(1, totalSteps, task("prepareForBuild"))
+            listener.onProgress(0.02f)
+            runSmartClean()
+
+            step = "prepare"
+            listener.onStep(2, totalSteps, task("createBuildDirs"))
+            listener.onProgress(0.04f)
+            prepareBuildDirs()
+
+            step = "resolve"
+            listener.onStep(3, totalSteps, task("resolveDependenciesGraph"))
+            listener.onProgress(0.08f)
+            runResolveDependencies()?.let { return@withContext it }
+
+            step = "download"
+            listener.onStep(4, totalSteps, task("downloadArtifacts"))
+            listener.onProgress(0.20f)
+            runDownloadArtifacts()?.let { return@withContext it }
+
+            step = "extract_aars"
+            listener.onStep(5, totalSteps, task("extractAarFiles"))
+            listener.onProgress(0.35f)
+            runExtractAars()?.let { return@withContext it }
+
+            step = "merge_resources"
+            listener.onStep(6, totalSteps, task("mergeResources"))
+            listener.onProgress(0.42f)
+            runMergeResourcesV2()?.let { return@withContext it }
+
+            step = "merge_assets"
+            listener.onStep(7, totalSteps, task("mergeAssets"))
+            listener.onProgress(0.46f)
+            runMergeAssets()
+
+            step = "merge_manifests"
+            listener.onStep(8, totalSteps, task("processMainManifest"))
+            listener.onProgress(0.50f)
+            runMergeManifestsV2()?.let { return@withContext it }
+
+            step = "aapt2_compile"
+            listener.onStep(9, totalSteps, task("compileResources"))
+            listener.onProgress(0.56f)
+            runAapt2CompileIncremental()?.let { return@withContext it }
+
+            step = "aapt2_link"
+            listener.onStep(10, totalSteps, task("linkResources"))
+            listener.onProgress(0.62f)
+            runAapt2Link()?.let { return@withContext it }
+
+            step = "library_r"
+            markStepStart(1)
+            listener.onStep(11, totalSteps, task("generateRFile"))
+            listener.onProgress(0.66f)
+            runLibraryRV3()?.let { return@withContext it }
+
+            step = "ecj"
+            markStepStart(2)
+            listener.onStep(12, totalSteps, task("compileJavaWithJavac"))
+            listener.onProgress(0.72f)
+            runEcj()?.let { return@withContext it }
+
+            step = "d8"
+            markStepStart(3)
+            listener.onStep(13, totalSteps, task("dexBuilder"))
+            listener.onProgress(0.80f)
+            runD8Incremental()?.let { return@withContext it }
+
+            step = "packaging"
+            markStepStart(4)
+            listener.onStep(14, totalSteps, task("packageApp"))
+            listener.onProgress(0.86f)
+            runPackaging()?.let { return@withContext it }
+
+            step = "native_libs"
+            markStepStart(5)
+            listener.onStep(15, totalSteps, task("mergeNativeLibs"))
+            listener.onProgress(0.90f)
+            runNativeLibs()
+
+            step = "zipalign"
+            markStepStart(6)
+            listener.onStep(16, totalSteps, task("zipalign"))
+            listener.onProgress(0.94f)
+            runZipAlign()?.let { return@withContext it }
+
+            step = "sign"
+            markStepStart(7)
+            listener.onStep(17, totalSteps, task("sign"))
+            listener.onProgress(0.98f)
+            runSigning()?.let { return@withContext it }
+
+            listener.onProgress(1.0f)
+            val dur = System.currentTimeMillis() - start
+            val variantLabel = if (env.isRelease) "RELEASE" else "DEBUG"
+            listener.onLog("SUCCESS", "═══ BUILD SUCCESS [$variantLabel] (${dur/1000}s) ═══")
+            BuildResult.Success(env.finalApk.absolutePath)
+        } catch (e: Throwable) {
+            FileLogger.logError("CRASH at $step", e)
+            listener.onLog("ERROR", "Fatal in $step: ${e.message}")
+            BuildResult.Failure("CRASH at $step: ${e.message}", step)
+        }
+    }
+
+    private fun prepareBuildDirs() {
+        listOf(
+            env.buildDir, env.genDir, env.classesDir, env.dexDir,
+            env.outputDir, env.extractedAarsDir, mergedResDir,
+            env.manifestMergeDir, mergedAssetsDir, resCacheDir, dexCacheDir
+        ).forEach { it.mkdirs() }
+    }
+
+    private fun runSmartClean() {
+        val decision = try { SmartClean(env.projectDir).decide(env) }
+        catch (e: Exception) { CleanDecision.FirstBuild }
+        when (decision) {
+            is CleanDecision.FirstBuild -> fullClean()
+            is CleanDecision.NotNeeded -> listener.onLog("SUCCESS", "Cache kept")
+            is CleanDecision.Needed -> {
+                for (r in decision.reasons) listener.onLog("WARNING", "- $r")
+                fullClean()
+            }
+        }
+    }
+
+    private fun fullClean() {
+        env.buildDir.deleteRecursively()
+        cache.clearAll()
+        env.extractedAars.clear()
+        env.libraryJars.clear()
+        env.libraryClassesJars.clear()
+        env.resolvedArtifacts = emptyList()
+        env.availableGraph = null
+        env.mergedManifest = null
+    }
+
+    private suspend fun runResolveDependencies(): BuildResult.Failure? {
+        val project = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            ServiceLocator.projectRepository.loadAll()
+                .find { it.path == env.projectDir.absolutePath }
+        }
+        val requested = project?.dependencies ?: emptyList()
+        if (requested.isEmpty()) {
+            listener.onLog("INFO", "No dependencies")
+            return null
+        }
+        listener.onLog("INFO", "📦 Resolving ${requested.size} dep(s)...")
+        val graph = try {
+            ServiceLocator.graphResolver.resolveGraph(requested,
+                object : GraphResolver.Listener {
+                    override fun onPhase(p: String) { listener.onLog("INFO", p) }
+                    override fun onProgress(c: Int, t: Int, i: String) {}
+                    override fun onLog(l: String, m: String) { listener.onLog(l, m) }
+                    override fun onConflict(c: VersionConflict) {
+                        listener.onLog("WARNING", "⚠ ${c.artifactKey}: ${c.requestedVersion} → ${c.selectedVersion}")
+                    }
+                })
+        } catch (e: Exception) {
+            return BuildResult.Failure("Graph resolve failed: ${e.message}", "resolve")
+        }
+        env.availableGraph = graph
+        listener.onLog("SUCCESS", "✓ Graph: ${graph.totalNodes} nodes")
+        return null
+    }
+
+    private suspend fun runDownloadArtifacts(): BuildResult.Failure? {
+        val graph = env.availableGraph ?: return null
+        if (graph.nodes.isEmpty()) return null
+        listener.onLog("INFO", "📥 Downloading ${graph.totalNodes}...")
+        val downloader = ArtifactDownloader(
+            ServiceLocator.dependencyCache,
+            ServiceLocator.httpFetcher,
+            ServiceLocator.repositoryManager,
+            ServiceLocator.verificationMetadataFor(env.projectDir)
+        )
+        val artifacts = downloader.download(graph.nodes, object : ArtifactDownloader.Listener {
+            override fun onProgress(c: Int, t: Int, a: String) {}
+            override fun onLog(l: String, m: String) { listener.onLog(l, m) }
+        })
+        env.resolvedArtifacts = artifacts
+        env.libraryJars.clear()
+        env.libraryJars.addAll(artifacts.filter { it.type == ArtifactType.JAR }.map { it.file })
+        listener.onLog("SUCCESS", "✓ ${artifacts.size} artifacts")
+        return null
+    }
+
+    private suspend fun runExtractAars(): BuildResult.Failure? {
+        val aarArtifacts = env.resolvedArtifacts.filter { it.type == ArtifactType.AAR }
+        if (aarArtifacts.isEmpty()) return null
+        listener.onLog("INFO", "📦 Extracting ${aarArtifacts.size} AAR(s)...")
+        env.extractedAars.clear()
+        env.libraryClassesJars.clear()
+        var n = 0
+        for (a in aarArtifacts) {
+            try {
+                val key = "${a.groupId}_${a.artifactId}_${a.version}"
+                    .replace('.', '_').replace('-', '_')
+                val outDir = File(env.extractedAarsDir, key)
+                val r = AarExtractor.extract(a.file, outDir, key) ?: continue
+                env.extractedAars.add(r)
+                r.classesJar?.let { env.libraryClassesJars.add(it) }
+                r.nestedJars.forEach { env.libraryClassesJars.add(it) }
+                n++
+            } catch (e: Exception) {
+                listener.onLog("WARNING", "Extract fail ${a.artifactId}: ${e.message}")
+            }
+        }
+        listener.onLog("SUCCESS", "✓ Extracted $n AAR(s)")
+        return null
+    }
+
+    private suspend fun runMergeResourcesV2(): BuildResult.Failure? {
+        listener.onLog("INFO", "🔀 Merging resources (V2)...")
+        return try {
+            val merger = ResourceQualifierMerger(env.buildDir)
+            val result = merger.merge(env.resDir, env.extractedAars)
+            listener.onLog("SUCCESS", "✓ Merged ${result.totalFiles} files")
+            if (result.conflicts.isNotEmpty())
+                listener.onLog("INFO", "${result.conflicts.size} conflicts resolved")
+            // Style merge
+            val styledCount = StyleThemeMerger.mergeAll(result.mergedDir)
+            if (styledCount > 0) listener.onLog("SUCCESS", "✓ Merged $styledCount style(s)")
+            null
+        } catch (e: Exception) {
+            FileLogger.logError("Resource merge V2 failed", e)
+            BuildResult.Failure("Resource merge: ${e.message}", "merge_resources")
+        }
+    }
+
+    private suspend fun runMergeAssets() {
+        try {
+            val appAssets = File(env.projectDir, "app/src/main/assets").takeIf { it.exists() }
+            val r = AssetsMerger.merge(appAssets, env.extractedAars, mergedAssetsDir)
+            if (r.count > 0) listener.onLog("SUCCESS", "✓ Merged ${r.count} asset(s)")
+        } catch (e: Exception) {
+            listener.onLog("WARNING", "Assets merge: ${e.message}")
+        }
+    }
+
+    private suspend fun runMergeManifestsV2(): BuildResult.Failure? {
+        val libManifests = env.extractedAars.mapNotNull { it.manifest }.filter { it.exists() }
+        if (libManifests.isEmpty()) {
+            env.mergedManifest = env.manifest
+            listener.onLog("INFO", "No library manifests")
+            return null
+        }
+        listener.onLog("INFO", "🔀 Merging ${libManifests.size} manifest(s) via V2...")
+        val out = File(env.manifestMergeDir, "AndroidManifest-merged.xml")
+        return try {
+            val appPkg = readPackageFromManifest(env.manifest) ?: ""
+            val placeholders = buildMap<String, String> {
+                put("applicationId", appPkg)
+                put("packageName", appPkg)
+                put("minSdk", env.minSdk.toString())
+                put("targetSdk", env.targetSdk.toString())
+            }
+            val result = ManifestMergerV2.merge(
+                appManifest = env.manifest,
+                libraryManifests = libManifests,
+                outputFile = out,
+                options = ManifestMergerV2.Options(placeholders = placeholders)
+            )
+            result.fold(
+                onSuccess = { r ->
+                    env.mergedManifest = r.outputFile
+                    listener.onLog("SUCCESS", "✓ Manifest merged (${r.stats.summary()})")
+                    if (r.warnings.isNotEmpty())
+                        for (w in r.warnings.take(5)) listener.onLog("WARNING", w)
+                    null
+                },
+                onFailure = { e ->
+                    BuildResult.Failure("Manifest merge: ${e.message}", "merge_manifests")
+                }
+            )
+        } catch (e: Exception) {
+            BuildResult.Failure("Manifest merge: ${e.message}", "merge_manifests")
+        }
+    }
+
+    private suspend fun runAapt2CompileIncremental(): BuildResult.Failure? {
+        if (!mergedResDir.exists()) {
+            listener.onLog("WARNING", "merged-res missing")
+            return null
+        }
+        // MemoryGuard
+        if (!MemoryGuard.checkBeforeHeavyStep(ServiceLocator.context(), "aapt2_compile") { s ->
+            listener.onLog("WARNING", "Memory: ${s.pretty()}")
+        }) {
+            return BuildResult.Failure("Memory too low for aapt2 compile", "aapt2_compile")
+        }
+
+        listener.onLog("INFO", "🎨 Compiling resources (incremental)...")
+        val compiler = IncrementalResourceCompiler(env.aapt2, resCacheDir)
+        val r = compiler.compile(mergedResDir, env.compiledResZip)
+
+        if (r.fromCache) {
+            listener.onLog("SUCCESS", "✓ Resources from cache (${r.durationMs}ms)")
+        } else {
+            listener.onLog("INFO", "  compiled ${r.fileCount} files (${r.durationMs}ms)")
+        }
+
+        if (!r.success || Aapt2ErrorParser.hasErrors(r.output)) {
+            val errors = Aapt2ErrorParser.parse(r.output).joinToString("\n")
+            return BuildResult.Failure(
+                errors.ifBlank { "aapt2 compile failed" }, "aapt2_compile"
+            )
+        }
+        if (!r.fromCache) listener.onLog("SUCCESS", "✓ Resources compiled")
+        return null
+    }
+
+    private suspend fun runAapt2Link(): BuildResult.Failure? {
+        listener.onLog("INFO", "🔗 Linking...")
+        val r = Aapt2Wrapper(env.aapt2).link(
+            manifest = env.effectiveManifest,
+            androidJar = env.androidJar,
+            mergedResZip = env.compiledResZip,
+            outApk = env.baseApk,
+            genDir = env.genDir,
+            minSdk = env.minSdk,
+            targetSdk = env.targetSdk
+        )
+        if (!r.success || Aapt2ErrorParser.hasErrors(r.output)) {
+            val errors = Aapt2ErrorParser.parse(r.output).joinToString("\n")
+            return BuildResult.Failure(errors.ifBlank { "aapt2 link failed" }, "aapt2_link")
+        }
+        listener.onLog("SUCCESS", "✓ Linked")
+        return null
+    }
+
+    private suspend fun runLibraryRV3(): BuildResult.Failure? {
+        if (env.extractedAars.isEmpty()) return null
+        listener.onLog("INFO", "🔧 Generating library R.java (V3)...")
+        return try {
+            val appRJava = env.genDir.walkTopDown()
+                .filter { it.isFile && it.name == "R.java" }.firstOrNull()
+            if (appRJava == null) {
+                listener.onLog("WARNING", "app R.java not found")
+                return null
+            }
+            val packages = mutableListOf<String>()
+            val filterMap = mutableMapOf<String, MutableSet<String>>()
+            for (aar in env.extractedAars) {
+                val m = aar.manifest ?: continue
+                if (!m.exists()) continue
+                val pkg = readPackageFromManifest(m) ?: continue
+                if (pkg.isBlank()) continue
+                packages.add(pkg)
+                val rTxt = aar.rTxt
+                if (rTxt != null && rTxt.exists()) {
+                    val set = filterMap.getOrPut(pkg) { mutableSetOf() }
+                    AarExtractor.parseRTxt(rTxt).keys.forEach { set.add(it) }
+                }
+            }
+            val result = LibraryRGeneratorV3.generate(
+                appRJava = appRJava,
+                libraryPackages = packages.distinct(),
+                rTxtFilters = filterMap,
+                genDir = env.genDir
+            )
+            listener.onLog("SUCCESS",
+                "✓ R.java for ${result.generatedFiles.size} packages " +
+                "(${result.entryCount} entries, ${result.styleableCount} styleables)")
+            null
+        } catch (e: Exception) {
+            FileLogger.logError("LibraryR V3 failed", e)
+            listener.onLog("WARNING", "LibraryR V3: ${e.message}")
+            null
+        }
+    }
+
+    private suspend fun runEcj(): BuildResult.Failure? {
+        val sources = collectJavaSources(env.srcDir) + collectJavaSources(env.genDir)
+        if (sources.isEmpty()) return BuildResult.Failure("No Java files", "ecj")
+        listener.onLog("INFO", "📝 Compiling ${sources.size} Java...")
+        val r = EcjCompiler().compile(
+            context = ServiceLocator.context(),
+            sources = sources,
+            androidJar = env.androidJar,
+            libraryJars = env.libraryJars,
+            libraryClassesJars = env.libraryClassesJars,
+            outputDir = env.classesDir
+        )
+        if (!r.success) {
+            return BuildResult.Failure(extractErrors(r.output), "ecj")
+        }
+        listener.onLog("SUCCESS", "✓ Java compiled")
+        return null
+    }
+
+    private suspend fun runD8Incremental(): BuildResult.Failure? {
+        val classes = env.classesDir.walkTopDown()
+            .filter { it.isFile && it.extension == "class" }.toList()
+        if (classes.isEmpty()) return BuildResult.Failure("No .class files", "d8")
+
+        // MemoryGuard قبل از D8
+        if (!MemoryGuard.checkBeforeHeavyStep(ServiceLocator.context(), "d8") { s ->
+            listener.onLog("WARNING", "Memory: ${s.pretty()}")
+        }) {
+            return BuildResult.Failure("Memory too low for D8", "d8")
+        }
+
+        // ProGuard rules
+        val proguardResult = try {
+            ProguardRulesIntegrator(env.projectDir).integrate(env.extractedAars)
+        } catch (e: Exception) {
+            listener.onLog("WARNING", "ProGuard: ${e.message}")
+            null
+        }
+        if (proguardResult != null && proguardResult.mergedFile != null) {
+            listener.onLog("INFO", "✓ ProGuard: ${proguardResult.totalLines} rules merged")
+        }
+
+        listener.onLog("INFO", "🔄 D8 (incremental) for ${classes.size} class file(s)...")
+        val compiler = IncrementalDexCompiler(dexCacheDir)
+        val r = compiler.compile(
+            appClassFiles = classes,
+            libraryJars = env.libraryJars,
+            libraryClassesJars = env.libraryClassesJars,
+            outputDir = env.dexDir,
+            androidJar = env.androidJar,
+            minApi = env.minSdk,
+            proguardRules = if (env.isRelease) proguardResult?.mergedFile else null,
+            releaseMode = env.isRelease,
+            mappingOutput = if (env.isRelease) {
+                File(env.mappingDir, env.mappingFileName).also {
+                    it.parentFile?.mkdirs()
+                }
+            } else null
+        )
+        if (!r.success) return BuildResult.Failure("D8: ${r.output.take(1500)}", "d8")
+        listener.onLog("SUCCESS",
+            "✓ Dex: ${r.finalDexFiles.size} file(s) — " +
+            "hits=${r.stats.libraryDexHits} misses=${r.stats.libraryDexMisses}")
+        return null
+    }
+
+    private suspend fun runPackaging(): BuildResult.Failure? {
+        val dexFiles = env.dexDir.listFiles { f -> f.isFile && f.extension == "dex" }
+            ?.sortedBy { it.name } ?: emptyList()
+        if (dexFiles.isEmpty()) return BuildResult.Failure("No .dex files", "packaging")
+        listener.onLog("INFO", "📦 Packing ${dexFiles.size} dex...")
+        val assetsDir = mergedAssetsDir
+            .takeIf { it.exists() && it.listFiles()?.isNotEmpty() == true }
+        val r = ApkPackager().addFiles(
+            baseApk = env.baseApk,
+            dexFiles = dexFiles,
+            outputApk = env.unsignedApk,
+            assetsDir = assetsDir,
+            nativeLibsDir = null
+        )
+        if (!r.success) return BuildResult.Failure(r.output, "packaging")
+        listener.onLog("SUCCESS", "✓ APK packaged")
+        return null
+    }
+
+    private suspend fun runNativeLibs() {
+        if (env.extractedAars.isEmpty()) return
+        try {
+            val r = NativeLibsPacker.addNativeLibs(
+                env.unsignedApk, env.extractedAars, env.unsignedApk
+            )
+            if (r.added > 0) listener.onLog("SUCCESS", "✓ Added ${r.added} .so")
+        } catch (e: Exception) {
+            listener.onLog("WARNING", "Native libs: ${e.message}")
+        }
+    }
+
+    private suspend fun runZipAlign(): BuildResult.Failure? {
+        val r = ZipalignWrapper(ServiceLocator.context()).align(env.unsignedApk, env.alignedApk)
+        if (!r.success) return BuildResult.Failure(r.output.take(500), "zipalign")
+        listener.onLog("SUCCESS", "✓ Aligned")
+        return null
+    }
+
+    private suspend fun runSigning(): BuildResult.Failure? {
+        val r = ApkSigner().sign(
+            env.alignedApk, env.finalApk, env.keystore,
+            env.keystoreAlias, env.keystorePassword,
+            ServiceLocator.context()
+        )
+        if (!r.success) return BuildResult.Failure(r.output.take(500), "signing")
+        listener.onLog("SUCCESS", "✓ Signed")
+        return null
+    }
+
+    private fun readPackageFromManifest(manifest: File): String? = try {
+        Regex("""package\s*=\s*["']([^"']+)["']""")
+            .find(manifest.readText())?.groupValues?.get(1)
+    } catch (_: Exception) { null }
+
+    private fun collectJavaSources(root: File): List<File> {
+        if (!root.exists()) return emptyList()
+        return root.walkTopDown().filter { it.isFile && it.extension == "java" }.toList()
+    }
+
+    private fun extractErrors(output: String): String {
+        if (output.isBlank()) return "Java compilation failed (empty ECJ output — check stubs/classpath)"
+        // اول خطاهای واقعی
+        val errors = output.lines()
+            .filter { it.contains("ERROR") || it.contains("error:") ||
+                      it.contains(".java:") || it.contains("Exception") ||
+                      it.contains("Error") || it.contains("Unsupported") ||
+                      it.contains("Unresolved") || it.contains("cannot") }
+            .take(30).joinToString("\n")
+        if (errors.isNotBlank()) return errors
+        // fallback: کل خروجی (تا 3000 کاراکتر)
+        return output.take(3000)
+    }
+}

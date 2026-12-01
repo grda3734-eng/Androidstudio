@@ -1,0 +1,183 @@
+package com.codebloom.androidstudio.data.dependency
+
+
+import com.codebloom.androidstudio.common.logger.FileLogger
+import java.io.File
+
+/**
+ * StyleThemeMerger — ادغام هوشمند <style> بین چند AAR.
+ *
+ * ═══ FIX-01 ═══
+ *  قبلاً این کلاس بعد از collapse شدن values در `values_merged_v2.xml`
+ *  صدا زده می‌شد → هیچ فایل مستقلی برای ادغام نمی‌ماند و متد همیشه 0
+ *  برمی‌گرداند (dead feature). الان:
+ *    1. روی فایل‌های جدا (که هنوز در values/ هستند) کار می‌کند
+ *    2. <style>ها را از همه فایل‌ها استخراج و union می‌کند
+ *    3. <style>ها را از فایل‌های اصلی حذف می‌کند (جلوگیری از duplicate)
+ *    4. همه را در یک فایل جدید `merged_styles.xml` می‌نویسد
+ *  سپس ResourceQualifierMerger همه را در یک values_merged_v2.xml جمع می‌کند.
+ */
+object StyleThemeMerger {
+
+    /** regex برای پیدا کردن کامل یک <style> در متن XML. */
+    private val STYLE_TAG_REGEX = Regex(
+        """<style\b[^>]*?(?:/>|>.*?</style>)""",
+        RegexOption.DOT_MATCHES_ALL
+    )
+
+    data class StyleEntry(
+        val name: String,
+        var parent: String?,
+        val items: MutableMap<String, String> = mutableMapOf(),
+        var source: String = ""
+    ) {
+        fun toXml(): String {
+            val sb = StringBuilder()
+            sb.append("  <style name=\"").append(name).append("\"")
+            if (!parent.isNullOrBlank()) sb.append(" parent=\"").append(parent).append("\"")
+            if (items.isEmpty()) {
+                sb.append("/>")
+            } else {
+                sb.append(">\n")
+                items.forEach { (n, v) ->
+                    sb.append("    <item name=\"").append(n).append("\">")
+                    sb.append(v)
+                    sb.append("</item>\n")
+                }
+                sb.append("  </style>")
+            }
+            return sb.toString()
+        }
+    }
+
+    /**
+     * ادغام styleهای یک values dir.
+     * @return تعداد styleهای یکتای ادغام‌شده
+     */
+    fun mergeStylesInDir(dir: File): Int {
+        if (!dir.exists() || !dir.isDirectory) return 0
+
+        val files = dir.listFiles { f ->
+            f.isFile && f.extension == "xml"
+                    && f.name != "values_merged_v2.xml"
+                    && f.name != "merged_styles.xml"
+        }?.sortedBy { it.name } ?: return 0
+
+        if (files.isEmpty()) return 0
+
+        val styles = linkedMapOf<String, StyleEntry>()
+
+        files.forEach { file ->
+            try {
+                parseStyles(file.readText()).forEach { entry ->
+                    val existing = styles[entry.name]
+                    if (existing == null) {
+                        styles[entry.name] = entry
+                    } else {
+                        // StyleConflictWarning: parent conflict detection
+                        if (!existing.parent.isNullOrBlank() &&
+                            !entry.parent.isNullOrBlank() &&
+                            existing.parent != entry.parent) {
+                            FileLogger.log(
+                                "StyleConflictWarning: style '" + entry.name +
+                                "' has parent '" + entry.parent + "' but keeping '" +
+                                existing.parent + "'"
+                            )
+                        }
+                        if (existing.parent.isNullOrBlank() && !entry.parent.isNullOrBlank()) {
+                            existing.parent = entry.parent
+                        }
+                        entry.items.forEach { (n, v) ->
+                            if (!existing.items.containsKey(n)) {
+                                existing.items[n] = v
+                            } else if (existing.items[n] != v) {
+                                FileLogger.log(
+                                    "StyleConflictWarning: item '" + n +
+                                    "' in style '" + entry.name +
+                                    "' differs (keeping first)"
+                                )
+                            }
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                FileLogger.log("StyleThemeMerger: parse fail " + file.name + ": " + e.message)
+            }
+        }
+
+        if (styles.isEmpty()) return 0
+
+        // از فایل‌های اصلی، <style>ها را حذف کن (aapt2 از duplicate شکایت می‌کند)
+        files.forEach { file ->
+            try {
+                val content = file.readText()
+                val cleaned = STYLE_TAG_REGEX.replace(content, "").trim()
+                if (cleaned != content) {
+                    file.writeText(cleaned)
+                }
+            } catch (_: Exception) { }
+        }
+
+        // همه‌ی styleهای ادغام‌شده را در فایل جدید بنویس
+        return try {
+            val outFile = File(dir, "merged_styles.xml")
+            val sb = StringBuilder()
+            sb.appendLine("""<?xml version="1.0" encoding="utf-8"?>""")
+            sb.appendLine("<resources>")
+            styles.values.forEach { sb.append("  ").append(it.toXml()).appendLine() }
+            sb.appendLine("</resources>")
+            outFile.writeText(sb.toString())
+            styles.size
+        } catch (e: Exception) {
+            FileLogger.logError("StyleThemeMerger write failed", e)
+            0
+        }
+    }
+
+    /** ادغام همه‌ی values dirهای یک res dir. */
+    fun mergeAll(mergedResDir: File): Int {
+        if (!mergedResDir.exists() || !mergedResDir.isDirectory) return 0
+        var total = 0
+        mergedResDir.listFiles()
+            ?.filter { it.isDirectory && (it.name == "values" || it.name.startsWith("values-")) }
+            ?.forEach { dir ->
+                try { total += mergeStylesInDir(dir) }
+                catch (e: Exception) {
+                    FileLogger.log("StyleThemeMerger dir fail: " + e.message)
+                }
+            }
+        return total
+    }
+
+    /** پارس styleها از یک XML. */
+    private fun parseStyles(xml: String): List<StyleEntry> {
+        val result = mutableListOf<StyleEntry>()
+
+        // robust_parse: extract body and attrs separately, then use regex for name/parent
+        val styleRegex = Regex(
+            """<style\b([^>]*)>(.*?)</style>|<style\b([^>]*)/>""",
+            RegexOption.DOT_MATCHES_ALL
+        )
+        val nameRegex = Regex("""\bname\s*=\s*"([^"]+)"""")
+        val parentRegex = Regex("""\bparent\s*=\s*"([^"]+)"""")
+        val itemRegex = Regex(
+            """<item\s+name\s*=\s*"([^"]+)"\s*>(.*?)</item>""",
+            RegexOption.DOT_MATCHES_ALL
+        )
+
+        styleRegex.findAll(xml).forEach { m ->
+            val attrs = m.groupValues[1].ifBlank { m.groupValues[3] }
+            val body = m.groupValues[2]
+
+            val name = nameRegex.find(attrs)?.groupValues?.get(1) ?: return@forEach
+            val parent = parentRegex.find(attrs)?.groupValues?.get(1)
+
+            val entry = StyleEntry(name = name, parent = parent, source = "parsed")
+            itemRegex.findAll(body).forEach { im ->
+                entry.items[im.groupValues[1]] = im.groupValues[2]
+            }
+            result.add(entry)
+        }
+        return result
+    }
+}

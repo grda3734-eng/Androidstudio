@@ -1,0 +1,362 @@
+package com.codebloom.androidstudio.ui.screen.dashboard
+
+
+import android.content.Context
+import androidx.compose.foundation.background
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Android
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.codebloom.androidstudio.common.permission.StoragePermission
+import com.codebloom.androidstudio.ui.component.ConfirmDialog
+import com.codebloom.androidstudio.ui.component.LoadingIndicator
+import com.codebloom.androidstudio.ui.component.ProjectCard
+import com.codebloom.androidstudio.ui.screen.dashboard.component.RecentBuildsSection
+import com.codebloom.androidstudio.ui.theme.*
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun DashboardScreen(
+    onOpenProject: (String) -> Unit = {},
+    onNewProject: () -> Unit = {},
+    onOpenSettings: () -> Unit = {},
+    viewModel: DashboardViewModel = viewModel()
+) {
+    val state by viewModel.state.collectAsState()
+    val context = LocalContext.current
+
+    var hasPermission by remember { mutableStateOf(StoragePermission.hasAccess(context)) }
+
+    // ═══ بارگذاری اولیه ═══
+    // ═══ Launcher برای مجوز READ/WRITE (Android 6-9) ═══
+    val storagePermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        val granted = result.values.all { it }
+        hasPermission = granted
+        if (granted) {
+            viewModel.loadProjects()
+        }
+    }
+
+    // ═══ بارگذاری اولیه ═══
+    // FIX-UX: در بازگشت از ناوبری، silent=true → بدون فلاش
+    LaunchedEffect(Unit) {
+        val silentRefresh = viewModel.state.value.projects.isNotEmpty()
+        when {
+            StoragePermission.hasAccess(context) -> {
+                hasPermission = true
+                viewModel.loadProjects(silent = silentRefresh)
+            }
+            StoragePermission.requiresAllFilesAccess() -> {
+                StoragePermission.openSettings(context)
+            }
+            StoragePermission.requiresRuntimeReadWrite() -> {
+                storagePermissionLauncher.launch(StoragePermission.runtimePermissions())
+            }
+            else -> {
+                hasPermission = true
+                viewModel.loadProjects()
+            }
+        }
+    }
+
+    // FIX23: toast share error — don't break main UI
+    LaunchedEffect(state.shareError) {
+        state.shareError?.let {
+            android.widget.Toast.makeText(context, it, android.widget.Toast.LENGTH_LONG).show()
+            // FIX-10: clear so a repeated identical error fires again
+            viewModel.clearShareError()
+        }
+    }
+
+    // ═══ FIX-UX: بازآوری silent روی ON_RESUME (بدون فلاش) ═══
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_RESUME) {
+                val granted = StoragePermission.hasAccess(context)
+                hasPermission = granted
+                if (granted && !viewModel.state.value.isLoading) {
+                    viewModel.loadProjects(silent = true)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    Scaffold(
+        containerColor = BgMain,
+        topBar = {
+            TopAppBar(
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        // App logo
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(
+                                    Brush.linearGradient(
+                                        listOf(Color(0xFF69F0AE), Color(0xFF00E676), Color(0xFF00A843))
+                                    )
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Default.Android,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(34.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(12.dp))
+                        Column {
+                            Text(
+                                "Android Studio",
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = TextPrimary
+                            )
+                            Text(
+                                if (state.projects.isEmpty()) "No projects"
+                                else "${state.projects.size} project" + (if (state.projects.size == 1) "" else "s"),
+                                fontSize = 11.sp,
+                                color = TextMuted
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    IconButton(onClick = onOpenSettings) {
+                        Icon(
+                            Icons.Default.Settings,
+                            contentDescription = "Settings",
+                            tint = TextSecond
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = BgSurface)
+            )
+        },
+        floatingActionButton = {
+            if (hasPermission) {
+                ExtendedFloatingActionButton(
+                    onClick = onNewProject,
+                    icon = {
+                        Icon(Icons.Default.Add, contentDescription = null, tint = BgDeep)
+                    },
+                    text = {
+                        Text(
+                            "New Project",
+                            fontWeight = FontWeight.SemiBold,
+                            color = BgDeep
+                        )
+                    },
+                    containerColor = Accent,
+                    contentColor = BgDeep
+                )
+            }
+        }
+    ) { padding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+        ) {
+            if (!hasPermission) {
+                PermissionScreen(context) {
+                    hasPermission = StoragePermission.hasAccess(context)
+                }
+            } else {
+                when {
+                    state.isLoading -> LoadingIndicator()
+
+                    state.error != null -> {
+                        ErrorScreen(state.error ?: "Unknown error") {
+                            viewModel.loadProjects()
+                        }
+                    }
+
+                    state.projects.isEmpty() -> EmptyProjectScreen()
+
+                    else -> {
+                        Column(Modifier.fillMaxSize()) {
+                            if (state.buildRecords.isNotEmpty()) {
+                                RecentBuildsSection(
+                                    records = state.buildRecords,
+                                    modifier = Modifier.padding(top = 8.dp, bottom = 4.dp)
+                                )
+                            }
+
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(
+                                    start = 16.dp, end = 16.dp,
+                                    top = 12.dp, bottom = 100.dp
+                                ),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                items(state.projects, key = { it.id }) { project ->
+                                    ProjectCard(
+                                        name = project.name,
+                                        packageName = project.packageName,
+                                        onClick = { onOpenProject(project.path) },
+                                        onShare = { viewModel.shareProject(context, project) },
+                                        onDelete = { viewModel.askDelete(project) },
+                                        shareInProgress = state.shareInProgressId == project.id
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    state.projectToDelete?.let { project ->
+        ConfirmDialog(
+            title = "Delete Project",
+            message = "Are you sure you want to delete \"${project.name}\"?",
+            onConfirm = { viewModel.confirmDelete() },
+            onDismiss = { viewModel.cancelDelete() }
+        )
+    }
+}
+
+@Composable
+private fun PermissionScreen(context: Context, onRetry: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(32.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            modifier = Modifier
+                .size(96.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(Warning.copy(alpha = 0.15f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                Icons.Default.Warning,
+                contentDescription = null,
+                tint = Warning,
+                modifier = Modifier.size(48.dp)
+            )
+        }
+        Spacer(Modifier.height(20.dp))
+        Text(
+            "Storage Access Required",
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold,
+            color = TextPrimary
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "To create and manage projects, please grant all-files access.",
+            textAlign = TextAlign.Center,
+            color = TextSecond,
+            fontSize = 13.sp
+        )
+        Spacer(Modifier.height(24.dp))
+        Button(
+            onClick = { StoragePermission.openSettings(context) },
+            colors = ButtonDefaults.buttonColors(
+                containerColor = Accent,
+                contentColor = BgDeep
+            )
+        ) {
+            Text("Open Settings", fontWeight = FontWeight.SemiBold)
+        }
+        Spacer(Modifier.height(10.dp))
+        OutlinedButton(onClick = onRetry) {
+            Text("Check Again", color = TextSecond)
+        }
+    }
+}
+
+@Composable
+private fun ErrorScreen(message: String, onRetry: () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxSize(),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text("Error: $message", color = ErrorRed)
+        Spacer(Modifier.height(16.dp))
+        Button(
+            onClick = onRetry,
+            colors = ButtonDefaults.buttonColors(containerColor = Accent)
+        ) {
+            Text("Retry")
+        }
+    }
+}
+
+@Composable
+private fun EmptyProjectScreen() {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(32.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            modifier = Modifier
+                .size(110.dp)
+                .clip(RoundedCornerShape(28.dp))
+                .background(Accent.copy(alpha = 0.1f)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                Icons.Default.Android,
+                contentDescription = null,
+                tint = Accent.copy(alpha = 0.7f),
+                modifier = Modifier.size(34.dp)
+            )
+        }
+        Spacer(Modifier.height(24.dp))
+        Text(
+            "No projects yet",
+            fontSize = 18.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = TextPrimary
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "Tap the + button to create\nyour first project",
+            fontSize = 13.sp,
+            color = TextMuted,
+            textAlign = TextAlign.Center,
+            lineHeight = 18.sp
+        )
+    }
+}

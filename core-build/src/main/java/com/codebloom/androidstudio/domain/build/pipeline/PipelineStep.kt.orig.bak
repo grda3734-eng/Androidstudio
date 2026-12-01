@@ -1,0 +1,5 @@
+
+interface PipelineStep {
+    val name: String
+    suspend fun execute(): Boolean
+}

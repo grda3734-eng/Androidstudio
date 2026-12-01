@@ -1,0 +1,109 @@
+package com.codebloom.androidstudio.navigation
+
+
+import androidx.compose.runtime.Composable
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import com.codebloom.androidstudio.ui.screen.dashboard.DashboardScreen
+import com.codebloom.androidstudio.ui.screen.dependencies.DependenciesScreen
+import com.codebloom.androidstudio.ui.screen.editor.EditorScreen
+import com.codebloom.androidstudio.ui.screen.mapping.MappingViewerScreen
+import com.codebloom.androidstudio.ui.screen.newproject.NewProjectScreen
+import com.codebloom.androidstudio.ui.screen.projectsettings.ProjectSettingsScreenGuarded
+import com.codebloom.androidstudio.ui.screen.settings.SettingsScreen
+import com.codebloom.androidstudio.ui.screen.settings.about.AboutScreen
+import com.codebloom.androidstudio.ui.screen.settings.appearance.AppearanceScreen
+import com.codebloom.androidstudio.ui.screen.settings.performance.PerformanceScreen
+import com.codebloom.androidstudio.ui.screen.settings.storage.StorageScreen
+
+@Composable
+fun AppNavHost() {
+    val navController = rememberNavController()
+
+    NavHost(navController = navController, startDestination = Routes.DASHBOARD) {
+
+        composable(Routes.DASHBOARD) {
+            DashboardScreen(
+                onOpenProject = { path -> navController.navigate(Routes.editor(path)) },
+                onNewProject = { navController.navigate(Routes.NEW_PROJECT) },
+                onOpenSettings = { navController.navigate(Routes.SETTINGS) }
+            )
+        }
+
+        composable(Routes.NEW_PROJECT) {
+            NewProjectScreen(
+                onCreated = { _ -> navController.popBackStack() },
+                onBack = { navController.popBackStack() }
+            )
+        }
+
+        composable(Routes.EDITOR) { entry ->
+            val path = entry.arguments?.getString("projectId") ?: ""
+            EditorScreen(
+                onOpenProjectSettings = { p ->
+                    navController.navigate(Routes.projectSettings(p))
+                },
+                projectId = path,
+                onBack = { navController.popBackStack() }
+            )
+        }
+
+        composable(Routes.PROJECT_SETTINGS) { entry ->
+            val path = entry.arguments?.getString("projectId") ?: ""
+            ProjectSettingsScreenGuarded(
+                projectPath = path,
+                onBack = { navController.popBackStack() },
+                onSaved = {
+                    navController.popBackStack()
+                },
+                onOpenDependencies = {
+                    navController.navigate(Routes.dependencies(path))
+                },
+            )
+        }
+
+        composable(Routes.DEPENDENCIES) { entry ->
+            val path = entry.arguments?.getString("projectId") ?: ""
+            DependenciesScreen(
+                projectPath = path,
+                onBack = { navController.popBackStack() }
+            )
+        }
+
+        composable(Routes.MAPPING_VIEWER) { entry ->
+            val path = entry.arguments?.getString("projectId") ?: ""
+            MappingViewerScreen(
+                projectPath = path,
+                onBack = { navController.popBackStack() }
+            )
+        }
+
+        // ═══ Settings Hub ═══
+        composable(Routes.SETTINGS) {
+            SettingsScreen(
+                onBack = { navController.popBackStack() },
+                onOpenAppearance = { navController.navigate(Routes.SETTINGS_APPEARANCE) },
+                onOpenPerformance = { navController.navigate(Routes.SETTINGS_PERFORMANCE) },
+                onOpenStorage = { navController.navigate(Routes.SETTINGS_STORAGE) },
+                onOpenAbout = { navController.navigate(Routes.SETTINGS_ABOUT) }
+            )
+        }
+
+        composable(Routes.SETTINGS_APPEARANCE) {
+            AppearanceScreen(onBack = { navController.popBackStack() })
+        }
+
+        composable(Routes.SETTINGS_PERFORMANCE) {
+            PerformanceScreen(onBack = { navController.popBackStack() })
+        }
+
+        composable(Routes.SETTINGS_STORAGE) {
+            StorageScreen(onBack = { navController.popBackStack() })
+        }
+
+        composable(Routes.SETTINGS_ABOUT) {
+            AboutScreen(onBack = { navController.popBackStack() })
+        }
+    }
+}

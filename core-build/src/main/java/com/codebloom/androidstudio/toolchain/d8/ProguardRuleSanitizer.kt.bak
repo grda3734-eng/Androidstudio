@@ -1,0 +1,177 @@
+package com.codebloom.androidstudio.toolchain.d8
+
+
+import com.codebloom.androidstudio.common.logger.FileLogger
+
+/**
+ * ProguardRuleSanitizer — پاکسازی قواعد ProGuard قبل از دادن به R8.
+ *
+ * ═══ چرا؟ ═══
+ *  بعضی AARها فایل proguard.txt ناقص یا ناسازگار دارن که R8 رو
+ *  کرش می‌کنه (مثلاً syntax error در middle of file). این کلاس قواعد
+ *  رو line-by-line بررسی می‌کنه و فقط خطوط معتبر رو نگه می‌داره.
+ *
+ * ═══ قواعد معتبر ═══
+ *  - کامنت: خطوطی که با # شروع می‌شن
+ *  - دایرکتیو: خطوطی که با - شروع می‌شن (keep, dontwarn, ...)
+ *  - کلاس/عضو pattern: خطوطی داخل بلوک { } که با . یا * یا کلمه شروع می‌شن
+ *  - خطوط خالی
+ *
+ * هر چیز دیگه → حذف با لاگ.
+ */
+object ProguardRuleSanitizer {
+
+    data class Result(
+        val sanitized: String,
+        val originalLines: Int,
+        val keptLines: Int,
+        val droppedLines: List<String>
+    )
+
+    private val KNOWN_DIRECTIVES = setOf(
+        "-keep", "-keepclassmembers", "-keepclasseswithmembers",
+        "-keepnames", "-keepclassmembernames", "-keepclasseswithmembernames",
+        "-dontwarn", "-dontnote", "-dontoptimize", "-dontshrink", "-dontobfuscate",
+        "-dontpreverify", "-dontusemixedcaseclassnames", "-dontskipnonpubliclibraryclasses",
+        "-dontskipnonpubliclibraryclassmembers",
+        "-ignorewarnings", "-printmapping", "-printseeds", "-printusage",
+        "-whyareyoukeeping", "-verbose", "-dontcompress", "-keepattributes",
+        "-keeppackagenames", "-adaptclassstrings", "-adaptresourcefilecontents",
+        "-adaptresourcefilenames", "-renamesourcefileattribute",
+        "-flattenpackagehierarchy", "-repackageclasses",
+        "-overloadaggressively", "-useuniqueclassmembernames",
+        "-allowaccessmodification", "-optimizations", "-optimizationpasses",
+        "-assumenosideeffects", "-assumenoexternalsideeffects",
+        "-assumenoescapingparameters", "-assumenoexternalreturnvalues",
+        "-target", "-injars", "-outjars", "-libraryjars",
+        "-if", "-include", "-basedirectory", "-keepdirectories",
+        "-dontwarn", "-dontnote", "-applymapping", "-obfuscationdictionary",
+        "-classobfuscationdictionary", "-packageobfuscationdictionary",
+        "-microedition", "-dontusemixedcaseclassnames", "-dontskipnonpubliclibraryclasses",
+        "-dontskipnonpubliclibraryclassmembers", "-dontpreverify",
+        "-dontoptimize", "-dontshrink", "-dontobfuscate",
+        "-keepparameternames", "-keeppackagenames",
+        "-allowaccessmodification", "-optimizationpasses",
+        "-dontusemixedcaseclassnames", "-useuniqueclassmembernames",
+        "-overloadaggressively", "-repackageclasses",
+        "-flattenpackagehierarchy", "-dontwarn", "-ignorewarnings",
+        "-keepattributes", "-keepdirectories", "-dontpreverify",
+        "-printseeds", "-printusage", "-printmapping"
+    )
+
+    fun sanitize(raw: String): Result {
+        val lines = raw.lines()
+        val kept = mutableListOf<String>()
+        val dropped = mutableListOf<String>()
+        var inBlock = 0  // عمق بلوک { }
+
+        for ((idx, rawLine) in lines.withIndex()) {
+            val line = rawLine.trimEnd()
+            val trimmed = line.trim()
+
+            // خط خالی → نگه‌دار
+            if (trimmed.isEmpty()) {
+                kept.add(line)
+                continue
+            }
+
+            // کامنت
+            if (trimmed.startsWith("#")) {
+                kept.add(line)
+                continue
+            }
+
+            // براکت‌ها: { و }
+            if (trimmed.endsWith("{")) {
+                inBlock++
+                kept.add(line)
+                continue
+            }
+            if (trimmed == "}") {
+                if (inBlock > 0) inBlock--
+                kept.add(line)
+                continue
+            }
+
+            // داخل بلوک: خطوط member pattern
+            if (inBlock > 0) {
+                // باید شامل '.' یا '<' یا کلمه‌ی کلیدی Java باشه
+                if (looksLikeMemberPattern(trimmed)) {
+                    kept.add(line)
+                } else {
+                    dropped.add("line ${idx + 1}: $trimmed")
+                }
+                continue
+            }
+
+            // دایرکتیو
+            if (trimmed.startsWith("-")) {
+                val directive = trimmed.split(Regex("\\s+"), limit = 2).first()
+                if (directive in KNOWN_DIRECTIVES) {
+                    kept.add(line)
+                } else {
+                    // دایرکتیو ناشناخته — احتمالن typo
+                    // بعضی AARها از دایرکتیوهای سفارشی استفاده می‌کنن،
+                    // ولی چون ممکنه R8 بشناسه، نگه‌دار ولی لاگ کن
+                    FileLogger.log("Proguard: unknown directive: $directive")
+                    kept.add(line)
+                }
+                continue
+            }
+
+            // خطی که اینجا می‌رسه = احتمالاً garbage
+            // چک: اگه شبیه rule معتبر باشه (شامل کلمه‌کلید جاوا)، نگه‌دار
+            if (looksLikeRule(trimmed)) {
+                kept.add(line)
+            } else {
+                dropped.add("line ${idx + 1}: $trimmed")
+            }
+        }
+
+        // اطمینان از بسته شدن بلوک‌ها
+        while (inBlock > 0) {
+            kept.add("}")
+            inBlock--
+            FileLogger.log("Proguard: added missing closing brace")
+        }
+
+        return Result(
+            sanitized = kept.joinToString("\n"),
+            originalLines = lines.size,
+            keptLines = kept.size,
+            droppedLines = dropped
+        )
+    }
+
+    private fun looksLikeMemberPattern(s: String): Boolean {
+        // الگوهایی مثل:
+        //   void onCreate(android.os.Bundle);
+        //   public static final int VALUE;
+        //   <init>(android.content.Context);
+        //   java.lang.String name;
+        return s.contains('(') || s.contains(';') || s.contains('@') ||
+                s.contains("public") || s.contains("private") ||
+                s.contains("protected") || s.contains("static") ||
+                s.contains("<init>") || s.contains("<clinit>") ||
+                s.contains("native") || s.contains("synchronized") ||
+                s.contains("volatile") || s.contains("transient") ||
+                s.contains("final") || s.contains("abstract") ||
+                s.contains('*') || s.contains(".")
+    }
+
+    private fun looksLikeRule(s: String): Boolean {
+        // اگه با کلمه شروع بشه و شامل . یا * باشه، احتمالاً rule ناقصه
+        return s.matches(Regex("^[\\w.*<>$]+(\\s+[\\w.*<>$]+)*$"))
+    }
+
+    /** چک سریع اینکه قواعد سالم هستن. */
+    fun validate(raw: String): String? {
+        // null = سالم
+        val open = raw.count { it == '{' }
+        val close = raw.count { it == '}' }
+        if (open != close) {
+            return "Mismatched braces: { × $open, } × $close"
+        }
+        return null
+    }
+}

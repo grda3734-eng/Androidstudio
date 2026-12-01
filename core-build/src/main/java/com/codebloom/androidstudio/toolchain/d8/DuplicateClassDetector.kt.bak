@@ -1,0 +1,189 @@
+package com.codebloom.androidstudio.toolchain.d8
+
+import com.codebloom.androidstudio.common.logger.FileLogger
+import java.io.File
+import java.util.zip.ZipFile
+
+/**
+ * DuplicateClassDetector - generic duplicate class detection.
+ *
+ * Runs before D8. If a .class appears in multiple jars, D8 crashes
+ * with "Compilation failed to complete". This detector finds those
+ * cases and excludes one of each pair, based on priority rules.
+ *
+ * Priority rules (higher wins):
+ *   1. Non-stub jar beats stub jar
+ *   2. Newer version beats older (extracted from filename)
+ *   3. Shorter name beats longer
+ *   4. Alphabetical (deterministic)
+ */
+class DuplicateClassDetector(
+    private val onWarning: ((String) -> Unit)? = null
+) {
+
+    data class DuplicateClass(
+        val className: String,
+        val jars: List<File>
+    )
+
+    data class Report(
+        val duplicates: List<DuplicateClass>,
+        val excludedJars: Set<File>,
+        val totalClasses: Int,
+        val totalJarsScanned: Int
+    ) {
+        fun summary(): String {
+            if (duplicates.isEmpty()) {
+                return "No duplicate classes (scanned $totalJarsScanned jars, $totalClasses classes)"
+            }
+            return "Found " + duplicates.size + " duplicate classes, " +
+                   "excluded " + excludedJars.size + " jars " +
+                   "(scanned $totalJarsScanned jars, $totalClasses classes)"
+        }
+    }
+
+    // =============================================================
+
+    fun detect(jars: List<File>): Report {
+        val classToJars = mutableMapOf<String, MutableList<File>>()
+        var totalClasses = 0
+        var scanned = 0
+
+        for (jar in jars) {
+            if (!jar.exists() || !jar.isFile) continue
+            if (jar.extension != "jar") continue
+            if (jar.length() == 0L) continue
+
+            scanned++
+            try {
+                ZipFile(jar).use { zip ->
+                    val entries = zip.entries()
+                    while (entries.hasMoreElements()) {
+                        val entry = entries.nextElement()
+                        if (entry.isDirectory) continue
+                        val name = entry.name
+                        if (!name.endsWith(".class")) continue
+                        if (name.startsWith("META-INF/")) continue
+
+                        totalClasses++
+                        classToJars.getOrPut(name) { mutableListOf() }.add(jar)
+                    }
+                }
+            } catch (e: Exception) {
+                FileLogger.log("DuplicateClassDetector: skip " + jar.name + ": " + e.message)
+            }
+        }
+
+        val duplicates = classToJars
+            .filter { (_, list) -> list.size > 1 }
+            .map { (cls, list) -> DuplicateClass(cls, list.distinct()) }
+
+        val excludedJars = resolve(duplicates)
+
+        return Report(duplicates, excludedJars, totalClasses, scanned)
+    }
+
+    // =============================================================
+    //  Auto-resolve: pick winner, exclude others
+    // =============================================================
+
+    private fun resolve(duplicates: List<DuplicateClass>): Set<File> {
+        if (duplicates.isEmpty()) return emptySet()
+
+        val excluded = mutableSetOf<File>()
+
+        // FIX34: cap pairs — worst case N jars all sharing a class = O(N^2)
+        val pairsToCheck = mutableSetOf<Pair<File, File>>()
+        val MAX_PAIRS = 10_000
+
+        for (dup in duplicates) {
+            val jars = dup.jars.sortedBy { it.name }
+            if (jars.size < 2) continue
+            for (i in 0 until jars.size) {
+                for (j in i + 1 until jars.size) {
+                    if (pairsToCheck.size >= MAX_PAIRS) break
+                    pairsToCheck.add(jars[i] to jars[j])
+                }
+                if (pairsToCheck.size >= MAX_PAIRS) break
+            }
+            if (pairsToCheck.size >= MAX_PAIRS) {
+                FileLogger.log("DuplicateClassDetector: pair limit reached ($MAX_PAIRS)")
+                break
+            }
+        }
+
+        for ((a, b) in pairsToCheck) {
+            if (a in excluded || b in excluded) continue
+            val loser = loserOf(a, b) ?: continue
+            excluded.add(loser)
+            onWarning?.invoke("Duplicate class: excluding ${loser.name} (keeping other jar)")
+        }
+
+        return excluded
+    }
+
+    /**
+     * Given two jars with a duplicate class, return the loser.
+     */
+    private fun loserOf(a: File, b: File): File? {
+        val aStub = isStub(a.name)
+        val bStub = isStub(b.name)
+
+        // Rule 1: stub loses
+        if (aStub && !bStub) return a
+        if (bStub && !aStub) return b
+
+        // Rule 2: lower version loses
+        val aVer = extractVersion(a.name)
+        val bVer = extractVersion(b.name)
+        if (aVer != null && bVer != null && aVer != bVer) {
+            return if (compareVersions(aVer, bVer) < 0) a else b
+        }
+
+        // Rule 3: shorter name wins (usually the parent artifact)
+        if (a.name.length != b.name.length) {
+            return if (a.name.length > b.name.length) a else b
+        }
+
+        // Rule 4: alphabetical
+        return if (a.name > b.name) a else b
+    }
+
+    /**
+     * Stub detection - artifacts that are known to be superseded.
+     */
+    private fun isStub(name: String): Boolean {
+        val lower = name.lowercase()
+
+        val stdlibJdk = Regex("""^kotlin-stdlib-jdk[78]-(\d+\.\d+\.\d+)""")
+            .find(lower)?.groupValues?.get(1)
+        if (stdlibJdk != null) {
+            val parts = stdlibJdk.split('.').mapNotNull { it.toIntOrNull() }
+            return parts.size >= 2 && (parts[0] > 1 || (parts[0] == 1 && parts[1] >= 8))
+        }
+        if (lower.startsWith("kotlin-stdlib-common")) return true
+        if (Regex("""^[\w.-]+-stub\.jar$""").matches(lower)) return true
+        if (lower.startsWith("listenablefuture")) return true
+
+        return false
+    }
+
+    private fun extractVersion(fileName: String): String? {
+        // e.g. kotlin-stdlib-1.8.22.jar -> 1.8.22
+        val base = fileName.removeSuffix(".jar")
+        val regex = Regex("""-(\d+(?:\.\d+)+(?:[-.][A-Za-z0-9_]+)*)$""")
+        val m = regex.find(base) ?: return null
+        return m.groupValues[1]
+    }
+
+    private fun compareVersions(a: String, b: String): Int {
+        val ap = a.split('.', '-', '_').map { it.toIntOrNull() ?: 0 }
+        val bp = b.split('.', '-', '_').map { it.toIntOrNull() ?: 0 }
+        for (i in 0 until maxOf(ap.size, bp.size)) {
+            val ai = ap.getOrNull(i) ?: 0
+            val bi = bp.getOrNull(i) ?: 0
+            if (ai != bi) return ai.compareTo(bi)
+        }
+        return 0
+    }
+}

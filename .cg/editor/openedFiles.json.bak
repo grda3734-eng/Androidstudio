@@ -1,0 +1,21 @@
+{
+  "allFiles": [
+    {
+      "file": "/storage/emulated/0/CodeOnTheGoProjects/Android Studio/settings.gradle.kts",
+      "selection": {
+        "end": {
+          "column": 0,
+          "index": 339,
+          "line": 17
+        },
+        "start": {
+          "column": 0,
+          "index": 339,
+          "line": 17
+        }
+      }
+    }
+  ],
+  "projectPath": "/storage/emulated/0/CodeOnTheGoProjects/Android Studio",
+  "selectedFile": "/storage/emulated/0/CodeOnTheGoProjects/Android Studio/settings.gradle.kts"
+}

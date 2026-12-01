@@ -1,0 +1,151 @@
+package com.codebloom.androidstudio.ui.screen.editor
+
+
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.codebloom.androidstudio.di.ServiceLocator
+import com.codebloom.androidstudio.domain.model.FileNode
+import com.codebloom.androidstudio.domain.model.flatten
+import com.codebloom.androidstudio.service.BuildForegroundState
+import com.codebloom.androidstudio.toolchain.installer.ApkInstallerV2
+import com.codebloom.androidstudio.toolchain.installer.InstallDiagnostic
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Locale
+
+/**
+ * Editor ViewModel — هسته‌ی اصلی.
+ */
+class EditorViewModel : ViewModel() {
+
+    internal val _state = MutableStateFlow(EditorState())
+    val state: StateFlow<EditorState> = _state.asStateFlow()
+
+    /** آخرین InstallDiagnostic برای نمایش در UI */
+    private val _lastInstallDiagnostic = MutableStateFlow<InstallDiagnostic?>(null)
+    val lastInstallDiagnostic: StateFlow<InstallDiagnostic?> =
+        _lastInstallDiagnostic.asStateFlow()
+
+    fun clearInstallDiagnostic() { _lastInstallDiagnostic.value = null }
+
+    val visibleNodes: List<FileNode>
+        get() = _state.value.rootNodes.flatten(_state.value.expandedPaths)
+
+    internal val scope: CoroutineScope get() = viewModelScope
+
+    internal var refreshJob: Job? = null
+    internal var autoSaveJob: Job? = null
+    internal var installJob: Job? = null // FIX-11
+    internal var lastTreeHash: Int = 0
+    internal var autoSavePending: Boolean = false
+    internal val timeFmtTL: ThreadLocal<SimpleDateFormat> = object : ThreadLocal<SimpleDateFormat>() {
+        override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    }
+    internal val timeFmt: SimpleDateFormat get() = timeFmtTL.get()!!  // FIX-07
+
+    // P3-FIX: pruned unused search fields (projectSearchJob, UI_* timings)
+    internal var searchDebounceJob: Job? = null
+
+    internal val SEARCH_DEBOUNCE_MS = 220L
+
+    init {
+        viewModelScope.launch {
+            BuildForegroundState.state.collect { s ->
+                if (_state.value.projectPath.isBlank()) return@collect
+                if (s.projectPath.isNotBlank() && s.projectPath != _state.value.projectPath) {
+                    return@collect
+                }
+                _state.value = _state.value.copy(
+                    isBuilding = s.isRunning,
+                    buildProgress = s.progress,
+                    buildPhase = s.phase,
+                    buildStepLabel = s.stepLabel,
+                    buildSteps = s.steps,
+                    buildLog = s.logs,
+                    problems = s.problems,
+                    apkPath = s.apkPath,
+                    errorMessage = s.error
+                )
+                if (!s.isRunning && s.apkPath != null && s.packageName.isNotBlank()) {
+                    val apkPath = s.apkPath
+                    val pkgName = s.packageName
+                    // FIX-61-INSTALL-RACE: cancel previous install BEFORE
+                    // consuming. If we consumed first while a previous install
+                    // was still active, the new APK result would be silently
+                    // dropped — build#2 succeeds but its APK is never installed.
+                    if (installJob?.isActive == true) {
+                        appendLog(LogLevel.WARNING,
+                            "Previous install still active — cancelling to install newer APK")
+                        try { installJob?.cancel()
+                        installJob?.join() } catch (_: Exception) { }
+                    }
+                    BuildForegroundState.consumeResult()
+                    // P0-FIX: actually assign to installJob so it can be
+                    // cancelled in onCleared() and to block concurrent installs
+                    installJob = viewModelScope.launch {
+                        var _installer: ApkInstallerV2? = null
+                        try {
+                            val listener = object : ApkInstallerV2.Listener {
+                                override suspend fun onLog(level: String, message: String) {
+                                    withContext(Dispatchers.Main) {
+                                        val lv = when (level) {
+                                            "SUCCESS" -> LogLevel.SUCCESS
+                                            "WARNING" -> LogLevel.WARNING
+                                            "ERROR" -> LogLevel.ERROR
+                                            else -> LogLevel.INFO
+                                        }
+                                        appendLog(lv, message)
+                                    }
+                                }
+
+                                override suspend fun onDiagnostic(d: InstallDiagnostic) {
+                                    withContext(Dispatchers.Main) {
+                                        _lastInstallDiagnostic.value = d
+                                        appendLog(LogLevel.INFO, "Install: ${d.title}")
+                                        if (!d.suggestion.isNullOrBlank()) {
+                                            appendLog(LogLevel.INFO, "  → ${d.suggestion}")
+                                        }
+                                    }
+                                }
+                            }
+                            val inst = ApkInstallerV2(ServiceLocator.context(), listener)
+                            _installer = inst
+                            inst.installAndLaunch(
+                                apk = File(apkPath),
+                                packageName = pkgName
+                            )
+                        } catch (e: Exception) {
+                            withContext(Dispatchers.Main) {
+                                appendLog(LogLevel.ERROR, "Install error: ${e.message}")
+                            }
+                        } finally {
+                            // FIX-05: release receiver scope to avoid context leak
+                            try { _installer?.close() } catch (_: Exception) { }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        saveSession()
+        refreshJob?.cancel()
+        autoSaveJob?.cancel()
+        installJob?.cancel() // FIX-11
+        TreeCache.invalidate(_state.value.projectPath)
+        // FIX-28: clean up completed-build state so a fresh ViewModel
+        // (after navigating away and back) starts without stale result.
+        // releaseFor() only clears if not running — safe during active build.
+        BuildForegroundState.releaseFor(_state.value.projectPath)
+    }
+}

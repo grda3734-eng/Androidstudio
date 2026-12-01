@@ -1,0 +1,63 @@
+package com.codebloom.androidstudio.domain.dependency
+
+
+/**
+ * Maven-compliant version comparison.
+ *
+ * ترتیب: alpha < beta < milestone < rc < snapshot < release < sp
+ *
+ * ─── Fix #4 ───
+ *  در نسخه قبلی، وقتی یک نسخه کوتاه‌تر از دیگری بود، false assumption
+ *  که "کوتاه‌تر = کوچک‌تر" باعث می‌شد:
+ *    1.0.0 vs 1.0.0-SNAPSHOT → 1.0.0 < 1.0.0-SNAPSHOT (غلط)
+ *  استاندارد Maven می‌گوید:
+ *    1.0.0 > 1.0.0-SNAPSHOT
+ *    1.0.0 > 1.0.0-alpha
+ *    2.0.0 > 2.0.0-rc1
+ *  راه‌حل: بخش گم‌شده = "" که به‌عنوان "release" (rank 6) تفسیر می‌شود.
+ */
+object MavenVersion {
+    private val QUALIFIERS = mapOf(
+        "alpha" to 1, "a" to 1,
+        "beta" to 2, "b" to 2,
+        "milestone" to 3, "m" to 3,
+        "rc" to 4, "cr" to 4,
+        "snapshot" to 5,
+        "" to 6, "final" to 6, "ga" to 6, "release" to 6,
+        "sp" to 7
+    )
+
+    fun compare(a: String, b: String): Int {
+        if (a == b) return 0
+        val ap = tokenize(a); val bp = tokenize(b)
+        val max = maxOf(ap.size, bp.size)
+        for (i in 0 until max) {
+            val at = ap.getOrNull(i) ?: ""
+            val bt = bp.getOrNull(i) ?: ""
+            val c = compareToken(at, bt)
+            if (c != 0) return c
+        }
+        return 0
+    }
+
+    private fun compareToken(a: String, b: String): Int {
+        val ai = a.toIntOrNull(); val bi = b.toIntOrNull()
+        if (ai != null && bi != null) return ai.compareTo(bi)
+        if (ai != null) return 1
+        if (bi != null) return -1
+        val ar = QUALIFIERS[a.lowercase()] ?: 100
+        val br = QUALIFIERS[b.lowercase()] ?: 100
+        if (ar != br) return ar.compareTo(br)
+        return a.compareTo(b)
+    }
+
+    private fun tokenize(v: String): List<String> {
+        // FIX-24: strip build metadata (SemVer: everything after +)
+        val noBuild = v.substringBefore('+')
+        return noBuild.split('.', '-', '_').filter { it.isNotEmpty() }
+    }
+
+    fun isSnapshot(v: String): Boolean =
+        v.endsWith("-SNAPSHOT", ignoreCase = true) ||
+        v.contains("SNAPSHOT")
+}

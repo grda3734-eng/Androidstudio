@@ -1,0 +1,368 @@
+package com.codebloom.androidstudio.data.dependency
+
+
+import com.codebloom.androidstudio.common.logger.FileLogger
+import java.io.File
+
+/**
+ * ResourceQualifierMerger — ادغام منابع با درک qualifierها.
+ *
+ * ═══ تفاوت با ValuesXmlMerger قدیمی ═══
+ *  قدیمی فقط values/ و values-* رو می‌شناخت. این نسخه:
+ *   1. همه‌ی qualifierها رو می‌شناسه: values-fa, values-v21, values-night, ...
+ *   2. برای فایل‌های غیر-XML (layout, drawable, mipmap) با نام یکسان:
+ *      - Qualifier بالاتر (خاص‌تر) برنده می‌شه
+ *      - در qualifier یکسان، app برنده می‌شه، بعد lib
+ *   3. برای XMLهای values، محتوا رو merge می‌کنه (نه فایل رو override)
+ *   4. گزارش دقیق conflictها
+ *
+ * ═══ قالب پوشه: ═══
+ *  res/
+ *    values/              → values (default)
+ *    values-fa/           → Persian
+ *    values-v21/          → API 21+
+ *    values-night/        → Dark mode
+ *    values-fa-v21-night/ → ترکیبی
+ *    drawable/            → default
+ *    drawable-hdpi/       → qualifier
+ */
+class ResourceQualifierMerger(
+    private val workDir: File
+) {
+
+    data class MergeResult(
+        val mergedDir: File,
+        val totalFiles: Int,
+        val conflicts: List<Conflict>,
+        val warnings: List<String>
+    ) {
+        data class Conflict(
+            val path: String,
+            val winner: String,
+            val loser: String,
+            val reason: String
+        )
+    }
+
+    private val QUALIFIER_REGEX = Regex("""^([a-z]+)(-(.+))?${'$'}""")
+
+    fun merge(
+        appResDir: File,
+        extractedAars: List<AarExtractor.ExtractedAar>
+    ): MergeResult {
+        val mergedDir = File(workDir, "merged-res-v2")
+        if (mergedDir.exists()) mergedDir.deleteRecursively()
+        mergedDir.mkdirs()
+
+        val conflicts = mutableListOf<MergeResult.Conflict>()
+        val warnings = mutableListOf<String>()
+        var totalFiles = 0
+
+        // ─── ۱. اول همه‌ی AARها ───
+        // FIX-13: sort by key for deterministic order
+        var idx = 0
+        for (aar in extractedAars.sortedBy { it.key }) {
+            val libRes = aar.resDir ?: continue
+            if (!libRes.exists()) continue
+            idx++
+            try {
+                val n = copyWithQualifierAwareness(
+                    src = libRes,
+                    dst = mergedDir,
+                    isApp = false,
+                    sourceLabel = "lib${idx}_${aar.key}",
+                    conflicts = conflicts
+                )
+                totalFiles += n
+            } catch (e: Exception) {
+                warnings.add("Failed merging res of ${aar.key}: ${e.message}")
+                FileLogger.logError("RQM failed for ${aar.key}", e)
+            }
+        }
+
+        // ─── ۲. بعد app (app wins) ───
+        if (appResDir.exists()) {
+            try {
+                val n = copyWithQualifierAwareness(
+                    src = appResDir,
+                    dst = mergedDir,
+                    isApp = true,
+                    sourceLabel = "app",
+                    conflicts = conflicts
+                )
+                totalFiles += n
+            } catch (e: Exception) {
+                warnings.add("Failed merging app res: ${e.message}")
+            }
+        }
+
+        // ─── ۳. XML merge داخل هر values-* ───
+        // BYPASS_STYLE_MERGER: StyleThemeMerger disabled.
+        // Let mergeAllValuesDirs handle ALL XML (styles included) with dedup.
+        // This matches Gradle's "first wins" behavior exactly.
+        try {
+            FileLogger.log("RQM: bypassing StyleThemeMerger, using mergeAllValuesDirs only")
+            val stats = mergeAllValuesDirs(mergedDir)
+            FileLogger.log("RQM: XML-merged ${stats.filesMerged} files, " +
+                "${stats.resourcesOut} resources, ${stats.conflicts} conflicts")
+        } catch (e: Exception) {
+            FileLogger.logError("RQM XML merge failed", e)
+            warnings.add("XML merge failed: ${e.message}")
+        }
+
+        return MergeResult(mergedDir, totalFiles, conflicts, warnings)
+    }
+
+    // ═══════════════════════════════════════════════════════
+    //  Core: copy with qualifier awareness
+    // ═══════════════════════════════════════════════════════
+
+    private fun copyWithQualifierAwareness(
+        src: File,
+        dst: File,
+        isApp: Boolean,
+        sourceLabel: String,
+        conflicts: MutableList<MergeResult.Conflict>
+    ): Int {
+        var count = 0
+        val priorityPrefix = if (isApp) "00" else "50"
+        // FIX-09: SHA-1 to avoid collisions
+        val sha = java.security.MessageDigest.getInstance("SHA-1")
+            .digest(sourceLabel.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+        val shortHash = priorityPrefix + sha.take(12)
+        src.walkTopDown().forEach { file ->
+            if (!file.isFile) return@forEach
+
+            val rel = file.absolutePath
+                .removePrefix(src.absolutePath)
+                .removePrefix(File.separator)
+                .replace('\\', '/')
+
+            // استخراج qualifier: "values-fa-v21/strings.xml" → dir="values-fa-v21", base="values"
+            val topDir = rel.substringBefore('/')
+            val rest = rel.substringAfter('/', "")
+
+            val isValuesXml = file.extension == "xml" &&
+                    (topDir == "values" || topDir.startsWith("values-"))
+
+            val targetRel = if (isValuesXml) {
+                // برای values XMLها از merge جداگانه استفاده می‌کنیم، اینجا با hash نام‌گذاری
+                val base = rest.substringAfterLast('/').removeSuffix(".xml")
+                if (rest.contains('/')) {
+                    val sub = rest.substringBeforeLast('/')
+                    "$topDir/$sub/${base}_$shortHash.xml"
+                } else {
+                    "$topDir/${base}_$shortHash.xml"
+                }
+            } else {
+                rel
+            }
+
+            val target = File(dst, targetRel)
+
+            if (target.exists()) {
+                // conflict
+                if (isApp) {
+                    target.delete()
+                    target.parentFile?.mkdirs()
+                    file.copyTo(target, overwrite = true)
+                    conflicts.add(MergeResult.Conflict(
+                        path = targetRel,
+                        winner = "app",
+                        loser = targetRel,
+                        reason = "app overrides library resource"
+                    ))
+                } else {
+                    // lib vs lib — qualifier بالاتر نمی‌تونه تعیین بشه، اولی برنده
+                    conflicts.add(MergeResult.Conflict(
+                        path = targetRel,
+                        winner = "first-lib",
+                        loser = sourceLabel,
+                        reason = "duplicate resource across libraries"
+                    ))
+                }
+            } else {
+                target.parentFile?.mkdirs()
+                file.copyTo(target, overwrite = true)
+            }
+            count++
+        }
+        return count
+    }
+
+    // ═══════════════════════════════════════════════════════
+    //  XML merge in values dirs
+    // ═══════════════════════════════════════════════════════
+
+    private data class XmlStats(
+        val filesMerged: Int,
+        val resourcesOut: Int,
+        val conflicts: Int
+    )
+
+    private fun mergeAllValuesDirs(root: File): XmlStats {
+        var filesMerged = 0
+        var resources = 0
+        var conflicts = 0
+
+        val subdirs = root.listFiles()?.filter { it.isDirectory } ?: return XmlStats(0, 0, 0)
+        for (sub in subdirs) {
+            if (sub.name != "values" && !sub.name.startsWith("values-")) continue
+            val s = mergeValuesDir(sub)
+            filesMerged += s.filesMerged
+            resources += s.resourcesOut
+            conflicts += s.conflicts
+        }
+        return XmlStats(filesMerged, resources, conflicts)
+    }
+
+    private fun mergeValuesDir(dir: File): XmlStats {
+        // FIX-13: deterministic ordering by (hash prefix, name)
+        // Priority: files starting with "00" (app) first, then "50" (lib), then alpha
+        val files = dir.listFiles { f ->
+            f.isFile && f.extension == "xml"
+                    && f.name != "values_merged_v2.xml"
+                    && f.name != "merged_styles.xml"
+        }?.sortedWith(
+            compareBy(
+                { it.name.take(2) },   // 00 → app first, 50 → lib
+                { it.name.lowercase() }
+            )
+        ) ?: return XmlStats(0, 0, 0)
+
+        if (files.size <= 1) return XmlStats(0, 0, 0)
+
+        // جمع‌آوری namespaces
+        val namespaces = mutableMapOf(
+            "android" to "http://schemas.android.com/apk/res/android",
+            "app" to "http://schemas.android.com/apk/res-auto"
+        )
+        files.forEach { file ->
+            try {
+                Regex("""xmlns:([a-zA-Z_][\w.\-]*)\s*=\s*"([^"]+)"""")
+                    .findAll(file.readText()).forEach { m ->
+                        namespaces[m.groupValues[1]] = m.groupValues[2]
+                    }
+            } catch (_: Exception) { }
+        }
+
+        val sb = StringBuilder()
+        sb.appendLine("""<?xml version="1.0" encoding="utf-8"?>""")
+        sb.append("<resources")
+        namespaces.forEach { (p, u) -> sb.append(" xmlns:").append(p).append("=\"").append(u).append("\"") }
+        sb.appendLine(">")
+
+        val seen = mutableSetOf<String>()
+        var dupCount = 0
+
+        files.forEach { file ->
+            try {
+                val text = file.readText()
+                // استخراج top-level elements
+                val inner = extractInner(text) ?: return@forEach
+                splitTopLevel(inner).forEach { elem ->
+                    val tag = extractTag(elem) ?: return@forEach
+                    val name = extractName(elem) ?: return@forEach
+                    val key = "$tag:$name"
+                    if (key in seen) { dupCount++; return@forEach }
+                    seen.add(key)
+                    sb.append("  ").append(elem).appendLine()
+                }
+            } catch (e: Exception) {
+                FileLogger.log("RQM: skip ${file.name}: ${e.message}")
+            }
+        }
+
+        sb.appendLine("</resources>")
+
+        files.forEach { try { it.delete() } catch (_: Exception) { } }
+        File(dir, "values_merged_v2.xml").writeText(sb.toString())
+
+        return XmlStats(files.size, seen.size, dupCount)
+    }
+
+    // ─── Text-based XML helpers ───
+
+    private fun extractInner(xml: String): String? {
+        val a = xml.indexOf("<resources")
+        if (a < 0) return null
+        val open = xml.indexOf('>', a)
+        if (open < 0) return null
+        val close = xml.lastIndexOf("</resources>")
+        if (close < 0 || close <= open) return null
+        return xml.substring(open + 1, close)
+    }
+
+    private fun splitTopLevel(inner: String): List<String> {
+        val result = mutableListOf<String>()
+        var i = 0
+        while (i < inner.length) {
+            while (i < inner.length && inner[i].isWhitespace()) i++
+            if (i >= inner.length) break
+            if (inner.startsWith("<!--", i)) {
+                val c = inner.indexOf("-->", i); if (c < 0) break
+                i = c + 3; continue
+            }
+            if (inner[i] != '<') { i++; continue }
+
+            val start = i
+            var depth = 0
+            var j = i
+            while (j < inner.length) {
+                if (inner[j] == '<') {
+                    if (inner.startsWith("<!--", j)) {
+                        val c = inner.indexOf("-->", j); if (c < 0) { j = inner.length; break }
+                        j = c + 3; continue
+                    }
+                    if (inner[j + 1] == '/') {
+                        depth--
+                        val c = inner.indexOf('>', j); if (c < 0) { j = inner.length; break }
+                        j = c + 1
+                        if (depth <= 0) break
+                        continue
+                    }
+                    val te = findTagEnd(inner, j)
+                    if (te < 0) { j = inner.length; break }
+                    val self = inner[te - 1] == '/'
+                    if (!self) depth++
+                    j = te + 1
+                    if (depth <= 0) break
+                    continue
+                }
+                j++
+            }
+            if (j > start) result.add(inner.substring(start, j).trim())
+            i = j
+        }
+        return result
+    }
+
+    private fun findTagEnd(s: String, start: Int): Int {
+        var i = start + 1
+        var q: Char? = null
+        while (i < s.length) {
+            val c = s[i]
+            if (q != null) { if (c == q) q = null }
+            else if (c == '"' || c == '\'') q = c
+            else if (c == '>') return i
+            i++
+        }
+        return -1
+    }
+
+    private fun extractTag(e: String): String? {
+        if (!e.startsWith("<")) return null
+        var i = 1
+        if (i < e.length && e[i] == '/') return null
+        val s = i
+        while (i < e.length && (e[i].isLetterOrDigit() || e[i] in "-_.:")) i++
+        if (i == s) return null
+        return e.substring(s, i)
+    }
+
+    private fun extractName(e: String): String? {
+        val m = Regex("""\bname\s*=\s*("([^"]*)"|'([^']*)')""").find(e) ?: return null
+        return m.groupValues[2].ifBlank { m.groupValues[3] }
+    }
+}

@@ -1,0 +1,121 @@
+package com.codebloom.androidstudio.ui.screen.dashboard
+
+
+import android.content.Context
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.codebloom.androidstudio.common.util.ShareHelper
+import com.codebloom.androidstudio.data.repository.ProjectRepository
+import com.codebloom.androidstudio.di.ServiceLocator
+import com.codebloom.androidstudio.domain.model.Project
+import com.codebloom.androidstudio.domain.usecase.ZipProjectUseCase
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
+
+class DashboardViewModel(
+    private val repo: ProjectRepository = ServiceLocator.projectRepository
+) : ViewModel() {
+
+    // isLoading از اول false — اسپینر اولیه نداریم
+    private val _state = MutableStateFlow(DashboardState(isLoading = false))
+    val state: StateFlow<DashboardState> = _state.asStateFlow()
+
+    private val zipUseCase = ZipProjectUseCase(ServiceLocator.context())
+
+    // FIX-UX: جلوگیری از flash هنگام بازگشت از Editor
+    @Volatile private var lastLoadTime = 0L
+    private val MIN_RELOAD_INTERVAL_MS = 2000L
+
+    /**
+     * لود پروژه‌ها. مستقیم از loadAll() استفاده می‌کند
+     * تا به StateFlow emit وابسته نباشد.
+     */
+    /**
+     * FIX-UX: silent = true → بدون نمایش LoadingIndicator.
+     * debounce: اگر خیلی زود دوباره صدا زده شد، نادیده بگیر.
+     */
+    fun loadProjects(silent: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (silent && now - lastLoadTime < MIN_RELOAD_INTERVAL_MS) return
+        lastLoadTime = now
+        viewModelScope.launch {
+            val showLoader = !silent || _state.value.projects.isEmpty()
+            if (showLoader) {
+                _state.value = _state.value.copy(isLoading = true, error = null, shareError = null)
+            } else {
+                _state.value = _state.value.copy(error = null, shareError = null)
+            }
+            try {
+                val records = try {
+                    ServiceLocator.buildHistoryRepository.records.value
+                } catch (_: Exception) { emptyList() }
+                _state.value = _state.value.copy(buildRecords = records)
+                val list = withContext(Dispatchers.IO) { repo.loadAll() }
+                _state.value = _state.value.copy(
+                    isLoading = false,
+                    projects = list,
+                    error = null
+                )
+            } catch (e: Exception) {
+                _state.value = _state.value.copy(
+                    isLoading = false,
+                    error = e.message ?: "Failed to load projects"
+                )
+            }
+        }
+    }
+
+    fun askDelete(project: Project) {
+        _state.value = _state.value.copy(projectToDelete = project)
+    }
+
+    fun cancelDelete() {
+        _state.value = _state.value.copy(projectToDelete = null)
+    }
+
+    fun confirmDelete() {
+        val project = _state.value.projectToDelete ?: return
+        viewModelScope.launch {
+            try {
+                ServiceLocator.deleteProjectUseCase(project)
+            } catch (e: Exception) {
+                // ignore
+            }
+            _state.value = _state.value.copy(projectToDelete = null)
+            loadProjects()
+        }
+    }
+
+
+    fun clearShareError() = _state.update {
+        if (it.shareError != null) it.copy(shareError = null) else it
+    }
+
+    fun shareProject(context: Context, project: Project) {
+        if (_state.value.shareInProgressId != null) return
+        viewModelScope.launch {
+            _state.value = _state.value.copy(shareInProgressId = project.id)
+            try {
+                val zip = withContext(Dispatchers.IO) { zipUseCase(project) }
+                ShareHelper.shareFile(
+                    context = context,
+                    file = zip,
+                    mimeType = "application/zip",
+                    chooserTitle = "Share Project: ${project.name}"
+                )
+            } catch (e: Exception) {
+                // FIX23: use shareError (transient) not error (breaks main UI)
+                _state.value = _state.value.copy(
+                    shareError = e.message ?: "Share failed"
+                )
+            } finally {
+                _state.value = _state.value.copy(shareInProgressId = null)
+            }
+        }
+    }
+}

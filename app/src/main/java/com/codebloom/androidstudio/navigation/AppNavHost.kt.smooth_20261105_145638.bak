@@ -1,0 +1,191 @@
+package com.codebloom.androidstudio.navigation
+
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import com.codebloom.androidstudio.ui.screen.dashboard.DashboardScreen
+import com.codebloom.androidstudio.ui.screen.dependencies.DependenciesScreen
+import com.codebloom.androidstudio.ui.screen.editor.EditorScreen
+import com.codebloom.androidstudio.ui.screen.mapping.MappingViewerScreen
+import com.codebloom.androidstudio.ui.screen.export.ExportProjectScreen
+import com.codebloom.androidstudio.ui.screen.export.ExportProjectViewModel
+import com.codebloom.androidstudio.ui.screen.export.ExportSuccessScreen
+import com.codebloom.androidstudio.ui.screen.newproject.NewProjectScreen
+import com.codebloom.androidstudio.ui.screen.projectsettings.ProjectSettingsScreenGuarded
+import com.codebloom.androidstudio.ui.screen.settings.SettingsScreen
+import com.codebloom.androidstudio.ui.screen.settings.about.AboutScreen
+import com.codebloom.androidstudio.ui.screen.settings.appearance.AppearanceScreen
+import com.codebloom.androidstudio.ui.screen.settings.performance.PerformanceScreen
+import com.codebloom.androidstudio.ui.screen.settings.storage.StorageScreen
+
+@Composable
+fun AppNavHost() {
+    val navController = rememberNavController()
+
+    NavHost(
+        navController = navController,
+        startDestination = Routes.DASHBOARD,
+
+        // ═══ Fast Material-3 slide+fade transitions ═══
+        enterTransition = {
+            slideInHorizontally(
+                animationSpec = tween(280, easing = FastOutSlowInEasing),
+                initialOffsetX = { it / 5 }
+            ) + fadeIn(animationSpec = tween(220, easing = FastOutSlowInEasing))
+        },
+        exitTransition = {
+            slideOutHorizontally(
+                animationSpec = tween(220, easing = FastOutLinearInEasing),
+                targetOffsetX = { -it / 10 }
+            ) + fadeOut(animationSpec = tween(180, easing = FastOutLinearInEasing))
+        },
+        popEnterTransition = {
+            slideInHorizontally(
+                animationSpec = tween(280, easing = FastOutSlowInEasing),
+                initialOffsetX = { -it / 5 }
+            ) + fadeIn(animationSpec = tween(220, easing = FastOutSlowInEasing))
+        },
+        popExitTransition = {
+            slideOutHorizontally(
+                animationSpec = tween(220, easing = FastOutLinearInEasing),
+                targetOffsetX = { it / 10 }
+            ) + fadeOut(animationSpec = tween(180, easing = FastOutLinearInEasing))
+        }
+    ) {
+
+        composable(Routes.DASHBOARD) {
+            DashboardScreen(
+                onOpenProject = { path -> navController.navigate(Routes.editor(path)) },
+                onNewProject = { navController.navigate(Routes.NEW_PROJECT) },
+                onOpenSettings = { navController.navigate(Routes.SETTINGS) },
+                onExportProject = { path -> navController.navigate(Routes.exportProject(path)) }
+            )
+        }
+
+        composable(Routes.NEW_PROJECT) {
+            NewProjectScreen(
+                onCreated = { path ->
+                    if (path.isNotBlank()) {
+                        navController.navigate(Routes.editor(path)) {
+                            popUpTo(Routes.DASHBOARD) {
+                                inclusive = false
+                                saveState = true
+                            }
+                            launchSingleTop = true
+                            restoreState = false
+                        }
+                    }
+                },
+                onBack = { navController.popBackStack() }
+            )
+        }
+
+        composable(Routes.EDITOR) { entry ->
+            val encoded = entry.arguments?.getString("projectId") ?: ""
+            val path = try {
+                String(android.util.Base64.decode(
+                    encoded,
+                    android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
+                ))
+            } catch (_: Exception) { "" }
+            EditorScreen(
+                onOpenProjectSettings = { p ->
+                    navController.navigate(Routes.projectSettings(p))
+                },
+                projectId = path,
+                onBack = { navController.popBackStack() }
+            )
+        }
+
+        composable(Routes.PROJECT_SETTINGS) { entry ->
+            val path = entry.arguments?.getString("projectId") ?: ""
+            ProjectSettingsScreenGuarded(
+                projectPath = path,
+                onBack = { navController.popBackStack() },
+                onSaved = {
+                    navController.popBackStack()
+                },
+            )
+        }
+
+        composable(Routes.DEPENDENCIES) { entry ->
+            val path = entry.arguments?.getString("projectId") ?: ""
+            DependenciesScreen(
+                projectPath = path,
+                onBack = { navController.popBackStack() }
+            )
+        }
+
+        
+        composable(Routes.EXPORT_PROJECT) { entry ->
+            val encoded = entry.arguments?.getString("projectPath") ?: ""
+            val path = android.net.Uri.decode(encoded)
+            
+            val exportViewModel: ExportProjectViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
+            val state by exportViewModel.state.collectAsState()
+            
+            if (state.exportedFile != null) {
+                ExportSuccessScreen(
+                    exportedFile = state.exportedFile!!,
+                    onDone = {
+                        exportViewModel.reset()
+                        navController.popBackStack()
+                    }
+                )
+            } else {
+                ExportProjectScreen(
+                    projectPath = path,
+                    onBack = { navController.popBackStack() },
+                    onExportSuccess = { /* Handled by state */ },
+                    viewModel = exportViewModel
+                )
+            }
+        }
+
+        composable(Routes.MAPPING_VIEWER) { entry ->
+            val path = entry.arguments?.getString("projectId") ?: ""
+            MappingViewerScreen(
+                projectPath = path,
+                onBack = { navController.popBackStack() }
+            )
+        }
+
+        // ═══ Settings Hub ═══
+        composable(Routes.SETTINGS) {
+            SettingsScreen(
+                onBack = { navController.popBackStack() },
+                onOpenAppearance = { navController.navigate(Routes.SETTINGS_APPEARANCE) },
+                onOpenPerformance = { navController.navigate(Routes.SETTINGS_PERFORMANCE) },
+                onOpenStorage = { navController.navigate(Routes.SETTINGS_STORAGE) },
+                onOpenAbout = { navController.navigate(Routes.SETTINGS_ABOUT) }
+            )
+        }
+
+        composable(Routes.SETTINGS_APPEARANCE) {
+            AppearanceScreen(onBack = { navController.popBackStack() })
+        }
+
+        composable(Routes.SETTINGS_PERFORMANCE) {
+            PerformanceScreen(onBack = { navController.popBackStack() })
+        }
+
+        composable(Routes.SETTINGS_STORAGE) {
+            StorageScreen(onBack = { navController.popBackStack() })
+        }
+
+        composable(Routes.SETTINGS_ABOUT) {
+            AboutScreen(onBack = { navController.popBackStack() })
+        }
+    }
+}

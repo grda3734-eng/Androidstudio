@@ -1,0 +1,108 @@
+package com.codebloom.androidstudio.common.permission
+
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.Settings
+import androidx.core.content.ContextCompat
+
+/**
+ * مدیریت مجوز ذخیره‌سازی در Android 9 → 16.
+ *
+ * استراتژی:
+ *  - Android 9 (28) و پایین‌تر: READ/WRITE زمان اجرا
+ *  - Android 10 (29): بدون مجوز — از پوشه‌ی اختصاصی اپ استفاده می‌کنیم
+ *  - Android 11+ (30+): MANAGE_EXTERNAL_STORAGE (All Files Access)
+ */
+object StoragePermission {
+
+    /** آیا روی این نسخه نیاز به MANAGE_EXTERNAL_STORAGE داریم؟ */
+    fun requiresAllFilesAccess(): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+
+    /** آیا روی این نسخه نیاز به READ/WRITE زمان اجرا داریم؟ */
+    fun requiresRuntimeReadWrite(): Boolean =
+        Build.VERSION.SDK_INT in Build.VERSION_CODES.M..Build.VERSION_CODES.Q
+
+    /**
+     * بررسی دسترسی.
+     *
+     * - API <= 22: همیشه true
+     * - API 23-28 (Android 6-9): نیاز به WRITE_EXTERNAL_STORAGE
+     * - API 29 (Android 10): true (پوشه‌ی اختصاصی اپ)
+     * - API 30+ (Android 11+): نیاز به isExternalStorageManager
+     */
+    fun hasAccess(context: Context): Boolean {
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R -> {
+                // Android 11+: All-files access via MANAGE_EXTERNAL_STORAGE
+                Environment.isExternalStorageManager()
+            }
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.M -> {
+                // Android 6..10: WRITE_EXTERNAL_STORAGE
+                // (Android 10 needs requestLegacyExternalStorage=true in manifest)
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+            else -> true
+        }
+    }
+
+    /** مجوزهایی که باید با RequestPermission گرفته شوند */
+    fun runtimePermissions(): Array<String> {
+        return if (requiresRuntimeReadWrite()) {
+            arrayOf(
+                Manifest.permission.READ_EXTERNAL_STORAGE,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE
+            )
+        } else emptyArray()
+    }
+
+    /** باز کردن تنظیمات برای MANAGE_EXTERNAL_STORAGE (Android 11+) */
+    fun openSettings(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            try {
+                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                    data = Uri.parse("package:${context.packageName}")
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                context.startActivity(intent)
+                return
+            } catch (_: Exception) { }
+            try {
+                val intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION).apply {
+                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                }
+                context.startActivity(intent)
+                return
+            } catch (_: Exception) { }
+        }
+        // FIX25: fallback for API 23-28 — open app details settings
+        try {
+            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:${context.packageName}")
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            }
+            context.startActivity(intent)
+        } catch (_: Exception) { }
+    }
+
+    /** توضیح متنی برای نمایش در UI */
+    fun description(): String {
+        return when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                "All-files access is required to manage projects on external storage."
+            requiresRuntimeReadWrite() ->
+                "Storage read/write permission is required to manage projects."
+            else ->
+                "Storage access is required."
+        }
+    }
+}

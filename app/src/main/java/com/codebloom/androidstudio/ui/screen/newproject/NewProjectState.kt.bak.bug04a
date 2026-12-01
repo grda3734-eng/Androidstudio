@@ -1,0 +1,12 @@
+package com.codebloom.androidstudio.ui.screen.newproject
+
+
+data class NewProjectState(
+    val name: String = "",
+    val packageName: String = "com.example.myapp",
+    val minSdk: Int = 24,
+    val targetSdk: Int = 34,
+    val isCreating: Boolean = false,
+    val error: String? = null,
+    val success: Boolean = false
+)

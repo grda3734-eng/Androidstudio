@@ -1,0 +1,133 @@
+package com.codebloom.androidstudio.templates
+
+
+import android.content.Context
+import android.content.res.AssetManager
+import java.io.File
+
+/**
+ * مدیریت templateهای پروژه که در assets/templates قرار دارند.
+ */
+object TemplateManager {
+
+    const val TEMPLATE_JAVA_EMPTY = "java_empty"
+
+    // FIX-62-BINARY-SAFE: extensions that must be copied as raw bytes.
+    // Treating them as UTF-8 text corrupts PNG / WEBP / fonts / any binary
+    // asset during template copy — e.g. the default launcher icon would
+    // come out broken after every project creation.
+    private val BINARY_EXTENSIONS = setOf(
+        "png", "jpg", "jpeg", "webp", "gif", "bmp", "ico", "svgz",
+        "mp3", "mp4", "wav", "ogg", "m4a", "aac", "flac",
+        "avi", "mov", "mkv", "webm", "3gp",
+        "ttf", "otf", "woff", "woff2", "eot",
+        "jar", "aar", "apk", "aab", "zip", "rar", "7z",
+        "tar", "gz", "bz2", "xz",
+        "so", "a", "o", "dylib", "dll", "exe",
+        "dex", "class",
+        "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+        "db", "sqlite", "realm", "hprof"
+    )
+
+    private fun isBinaryFileName(name: String): Boolean {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return ext in BINARY_EXTENSIONS
+    }
+
+    /** لیست templateهای موجود */
+    fun listTemplates(context: Context): List<String> {
+        return try {
+            context.assets.list("templates")?.toList() ?: emptyList()
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    /**
+     * کپی بازگشتی یک پوشه از assets به دیسک، با variable replacement.
+     *
+     * @param assetPath مسیر asset (مثلاً "templates/java_empty/res")
+     * @param destDir پوشه‌ی مقصد روی دیسک
+     * @param replacements نگاشت ${KEY} → value
+     */
+    fun copyAssetDir(
+        assets: AssetManager,
+        assetPath: String,
+        destDir: File,
+        replacements: Map<String, String>
+    ) {
+        val children = try {
+            assets.list(assetPath) ?: return
+        } catch (e: Exception) {
+            return
+        }
+
+        if (children.isEmpty()) {
+            // FIX-08: file OR empty dir
+            try {
+                assets.open(assetPath).close()
+                copyAssetFile(assets, assetPath, destDir, replacements)
+            } catch (_: Exception) {
+                if (!destDir.exists()) destDir.mkdirs()
+            }
+            return
+        }
+
+        if (!destDir.exists()) destDir.mkdirs()
+
+        for (child in children) {
+            val childAsset = "$assetPath/$child"
+            val childDest = File(destDir, child)
+            val subChildren = try {
+                assets.list(childAsset) ?: emptyArray()
+            } catch (e: Exception) {
+                emptyArray()
+            }
+
+            if (subChildren.isEmpty()) {
+                copyAssetFile(assets, childAsset, childDest, replacements)
+            } else {
+                copyAssetDir(assets, childAsset, childDest, replacements)
+            }
+        }
+    }
+
+    /**
+     * کپی یک فایل از assets با variable replacement.
+     *
+     * @param assetPath مسیر فایل در assets
+     * @param destFile فایل مقصد
+     * @param replacements نگاشت ${KEY} → value
+     */
+    fun copyAssetFile(
+        assets: AssetManager,
+        assetPath: String,
+        destFile: File,
+        replacements: Map<String, String>
+    ) {
+        try {
+            destFile.parentFile?.mkdirs()
+
+            // FIX-62-BINARY-SAFE: binary files must be copied as raw bytes.
+            // Reading a PNG / WEBP / font / etc. as UTF-8 text and writing
+            // it back destroys the byte sequence.
+            if (isBinaryFileName(destFile.name)) {
+                assets.open(assetPath).use { input ->
+                    destFile.outputStream().use { output ->
+                        input.copyTo(output, bufferSize = 8192)
+                    }
+                }
+                return
+            }
+
+            // Text file: read, substitute variables, write
+            var content = assets.open(assetPath).bufferedReader().use { it.readText() }
+            for ((key, value) in replacements) {
+                content = content.replace("\${'$'}{$key}", value)
+            }
+            destFile.writeText(content)
+        } catch (e: Exception) {
+            // silent: do not leave a half-written file
+        }
+    }
+}
